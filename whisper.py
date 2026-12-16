@@ -1115,6 +1115,18 @@ class WhisperApp:
             notify("Whisper needs permission", "Grant Accessibility and Input Monitoring, then restart.")
             open_settings("accessibility")
             raise SystemExit(1)
+        try:
+            import ctypes as _ct
+            _asvc = _ct.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+            _asvc.AXIsProcessTrusted.restype = _ct.c_bool
+            _ax = bool(_asvc.AXIsProcessTrusted())
+            _im = bool(Quartz.CGPreflightListenEventAccess())
+            _en = bool(Quartz.CGEventTapIsEnabled(self.tap)) if self.tap is not None else False
+            log(f"permissions: accessibility={'yes' if _ax else 'no'} input_monitoring={'yes' if _im else 'no'} tap_enabled={'yes' if _en else 'no'}")
+            if not _im:
+                Quartz.CGRequestListenEventAccess()
+        except Exception as exc:  # noqa: BLE001
+            log(f"permission check error: {exc}")
         self.watchdog.start()
 
         import hud as ui
