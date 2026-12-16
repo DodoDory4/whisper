@@ -5,7 +5,7 @@ engine = "parakeet"                               # parakeet = local M4 GPU (~0.
 parakeet_path = "models/ggml-parakeet-tdt-0.6b-v3-q8_0.bin"
 path = "models/ggml-large-v3-turbo-q5_0.bin"      # offline Whisper fallback
 keep_loaded = true
-language = "en"                                   # switch in the menu bar (English / Nederlands)
+language = "auto"                                 # auto-detects English & Dutch (override in menu bar)
 threads = 4
 live_chunking = true                              # transcribe pauses in the background during long takes
 dictionary = ["Malaga", "Arnhem", "Claude", "SuperBot", "Whisper"]

@@ -62,6 +62,9 @@ def _build_system(names: list[str] | None = None, language: str | None = None) -
     elif language == "nl":
         prompt += ("\n- The speaker is dictating in Dutch (Nederlands). "
                    "Keep Dutch and fix any misheard short English words (like 'the' -> 'de') back to Dutch.")
+    else:
+        prompt += ("\n- The speaker switches freely between English and Dutch. "
+                   "Automatically match whichever language they spoke and never translate between them.")
     if names:
         prompt += ("\n- Spell these names/words exactly like this when heard or misheard "
                    "(e.g. phonetic near-misses): " + ", ".join(str(n) for n in names) + ".")

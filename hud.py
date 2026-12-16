@@ -1,7 +1,7 @@
 """Tiny floating pill at the bottom of the screen that shows Whisper's state.
 
-listening  -> red pulsing dot + live mic level bars + "Listening"
-working    -> amber dot + wave + "Transcribing…"
+listening  -> red pulsing dot + live mic level bars
+working    -> amber dot + subtle wave
 None       -> hidden
 
 All AppKit calls happen on the main thread in tick(); other threads only call set().
@@ -17,16 +17,13 @@ from AppKit import (
     NSBezierPath,
     NSColor,
     NSEvent,
-    NSFont,
     NSMakeRect,
     NSPanel,
     NSScreen,
-    NSString,
 )
 
-W, H = 194, 38
-BARS = 7
-LABELS = {"listening": "Listening", "working": "Transcribing…"}
+W, H = 94, 30
+BARS = 9
 _WAKE_SUBTYPE = 0x4D55  # "MU" — internal wakeup event for pump()
 
 
@@ -114,7 +111,8 @@ class MenuBar:
             self.on_pick(value)
 
     def show(self, code: str) -> None:
-        self.item.button().setTitle_(f"🎙 {code.upper()}")
+        title = "🎙" if code == "auto" else f"🎙 {code.upper()}"
+        self.item.button().setTitle_(title)
         for c, entry in self.language_items.items():
             entry.setState_(AppKit.NSControlStateValueOn if c == code else AppKit.NSControlStateValueOff)
 
@@ -125,7 +123,6 @@ class _PillView(AppKit.NSView):
         if self is None:
             return None
         self.mode = "listening"
-        self.tag = ""
         self.levels = [0.0] * BARS
         self.phase = 0.0
         return self
@@ -135,8 +132,16 @@ class _PillView(AppKit.NSView):
 
     def drawRect_(self, rect):
         bounds = self.bounds()
-        NSColor.colorWithCalibratedWhite_alpha_(0.08, 0.9).setFill()
-        NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bounds, H / 2, H / 2).fill()
+        pill = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bounds, H / 2, H / 2)
+        NSColor.colorWithCalibratedWhite_alpha_(0.08, 0.92).setFill()
+        pill.fill()
+
+        # Subtle crisp rim so the pill stands out cleanly against dark windows too.
+        inset = NSMakeRect(0.5, 0.5, bounds.size.width - 1.0, bounds.size.height - 1.0)
+        border = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(inset, (H - 1) / 2, (H - 1) / 2)
+        border.setLineWidth_(1.0)
+        NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.14).setStroke()
+        border.stroke()
 
         listening = self.mode == "listening"
         if listening:
@@ -144,29 +149,18 @@ class _PillView(AppKit.NSView):
         else:
             dot = NSColor.systemOrangeColor()
         dot.setFill()
-        NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(15, H / 2 - 5, 10, 10)).fill()
+        NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(12, H / 2 - 4, 8, 8)).fill()
 
-        NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.9).setFill()
-        x = 34
+        NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.92).setFill()
+        x = 30
         for i, level in enumerate(self.levels):
             if not listening:
-                level = 0.15 + 0.35 * (1 + math.sin(self.phase * 7 - i * 0.9)) / 2
-            h = 4 + level * 20
+                level = 0.15 + 0.35 * (1 + math.sin(self.phase * 7 - i * 0.8)) / 2
+            h = 4 + level * 18
             NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
                 NSMakeRect(x, H / 2 - h / 2, 3, h), 1.5, 1.5
             ).fill()
             x += 6
-
-        attrs = {
-            AppKit.NSFontAttributeName: NSFont.systemFontOfSize_weight_(13, AppKit.NSFontWeightMedium),
-            AppKit.NSForegroundColorAttributeName: NSColor.whiteColor(),
-        }
-        label = LABELS.get(self.mode, "")
-        if self.tag and listening:
-            label += f" · {self.tag}"
-        NSString.stringWithString_(label).drawAtPoint_withAttributes_(
-            (x + 8, H / 2 - 8.5), attrs
-        )
 
 
 class Hud:
@@ -271,7 +265,6 @@ class Hud:
 
         self.shown = mode
         self.view.mode = mode
-        self.view.tag = self.tag
         self.view.phase = now
         if mode == "listening" and (now - self._last_sample) >= (1 / 35):
             level = max(0.0, min(1.0, float(self.level_source())))

@@ -49,7 +49,7 @@ from CoreFoundation import (
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.toml"
 STATE_PATH = ROOT / ".whisper-state.json"
-LANGUAGES = {"en": "English", "nl": "Nederlands"}
+LANGUAGES = {"auto": "Auto (English / Nederlands)", "en": "English", "nl": "Nederlands"}
 TARGET_SAMPLE_RATE = 16000
 
 SOUND_START = "/System/Library/Sounds/Tink.aiff"
@@ -81,7 +81,7 @@ DEFAULTS = {
         "path": "models/ggml-large-v3-turbo-q5_0.bin",
         "keep_loaded": True,
         "per_language": {"nl": "models/ggml-large-v3-turbo-q5_0.bin"},
-        "language": "en",
+        "language": "auto",
         "threads": 4,
         "dictionary": [],
         "scribe_model": "scribe_v2",
@@ -436,7 +436,7 @@ def save_state(**changes) -> None:
 def load_language(default: str) -> str:
     code = load_state().get("language", default)
     if code not in LANGUAGES:
-        code = default if default in LANGUAGES else "en"
+        code = default if default in LANGUAGES else "auto"
         save_language(code)
     return code
 
@@ -1234,12 +1234,18 @@ class WhisperApp:
     def _watchdog(self) -> None:
         up_polls = 0
         asked_end_at = None
+        tap_warned = False
         while not self._stopping:
             time.sleep(WATCHDOG_POLL_S)
             try:
-                if self.tap is not None and not Quartz.CGEventTapIsEnabled(self.tap):
-                    Quartz.CGEventTapEnable(self.tap, True)
-                    log("watchdog: keyboard listener was off; re-enabled")
+                if self.tap is not None:
+                    if not Quartz.CGEventTapIsEnabled(self.tap):
+                        Quartz.CGEventTapEnable(self.tap, True)
+                        if not tap_warned:
+                            log("watchdog: keyboard listener was off; re-enabled")
+                            tap_warned = True
+                    else:
+                        tap_warned = False
                 now = time.monotonic()
                 age = now - self.state_since
                 if self.state != RECORDING:
@@ -1479,9 +1485,12 @@ class WhisperApp:
 
         fix_s = 0.0
         raw_heard = text
-        if text and self.cleaner is not None and self._needs_cleanup(text, lang):
+        fix_lang = text_language(text) if lang == "auto" else lang
+        if fix_lang not in ("en", "nl"):
+            fix_lang = None if lang == "auto" else lang
+        if text and self.cleaner is not None and self._needs_cleanup(text, fix_lang or lang):
             fix_started = time.monotonic()
-            text = self.cleaner.fix(text, language=lang)
+            text = self.cleaner.fix(text, language=fix_lang)
             fix_s = time.monotonic() - fix_started
             if text != raw_heard:
                 log(f"heard: {raw_heard}")
