@@ -1,0 +1,13 @@
+.venv/
+models/
+__pycache__/
+*.pyc
+.murmur.lock
+.murmur-state.json
+murmur.log
+.clips/
+.env
+.bench/
+*.bak-*
+*.log
+.DS_Store

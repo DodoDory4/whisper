@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Murmur self-test. Read-only: benchmarks the live pipeline, changes nothing.
+
+    ./selftest            full check (tests local Parakeet + Groq + Dutch)
+    ./selftest --offline  only config + process checks, no network
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import time
+import wave
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+VENV = ROOT / ".venv" / "bin" / "python"
+if VENV.exists() and Path(sys.executable) != VENV and not os.environ.get("MURMUR_SELFTEST"):
+    os.environ["MURMUR_SELFTEST"] = "1"
+    os.execv(str(VENV), [str(VENV), str(Path(__file__).resolve()), *sys.argv[1:]])
+sys.path.insert(0, str(ROOT))
+
+OK, WARN, BAD = "ok  ", "warn", "FAIL"
+problems = []
+
+
+def line(label: str, value: str, status: str = OK) -> None:
+    print(f"  [{status}] {label:<22} {value}")
+    if status != OK:
+        problems.append(f"{label}: {value}")
+
+
+def app_pids() -> list[int]:
+    out = subprocess.run(["pgrep", "-f", "murmur.py"], capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+
+def last_dictations(count: int = 8) -> list[str]:
+    log = Path.home() / "Library" / "Logs" / "murmur.log"
+    if not log.exists():
+        return []
+    takes = [l.rstrip() for l in log.read_text(errors="replace").splitlines()
+             if re.match(r"\[murmur\] \d+\.\d+s ", l)]
+    return takes[-count:]
+
+
+def wav_seconds(path: Path) -> float:
+    with wave.open(str(path)) as w:
+        return w.getnframes() / w.getframerate()
+
+
+def newest_clip(min_seconds: float = 0.0) -> Path | None:
+    clips = sorted((ROOT / ".clips").glob("*-sent.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for clip in clips:
+        try:
+            if wav_seconds(clip) >= min_seconds:
+                return clip
+        except Exception:
+            continue
+    return None
+
+
+def main() -> int:
+    offline = "--offline" in sys.argv
+    print("Murmur self-test — read-only, changes nothing\n")
+
+    import murmur
+    cfg = murmur.load_config()
+    print("Setup")
+    pids = app_pids()
+    line("app running", f"yes (pid {pids[0]})" if pids else "not running — start it with ./murmur",
+         OK if pids else BAD)
+    stt = cfg["model"].get("engine", "parakeet")
+    per_lang = cfg["model"].get("per_language_engine") or {}
+    extra = f" (overrides: {per_lang})" if per_lang else ""
+    line("speech to text", f"{stt}{extra}")
+    pmodel = Path(cfg["model"].get("parakeet_path", "models/ggml-parakeet-tdt-0.6b-v3-q8_0.bin"))
+    pmodel = pmodel if pmodel.is_absolute() else ROOT / pmodel
+    line("parakeet model", f"{pmodel.name} ({pmodel.stat().st_size / 1e6:.0f} MB)" if pmodel.exists() else "missing",
+         OK if pmodel.exists() else WARN)
+    fix = cfg["cleanup"].get("engine", "groq")
+    fmodel = cfg["cleanup"].get("groq_model", "qwen/qwen3.8-27b") if fix == "groq" else cfg["cleanup"].get("claude_model", "")
+    line("grammar fixer", f"{fix} · {fmodel}")
+    keys = {name: bool(murmur.api_key(name)) for name in ("ELEVENLABS_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY")}
+    line("keys", "  ".join(f"{k.split('_')[0].lower()} {'yes' if v else 'no'}" for k, v in keys.items()))
+
+    clip = newest_clip(1.5)
+    if clip:
+        line("newest recording", f"{clip.name} ({wav_seconds(clip):.1f}s)")
+    else:
+        line("newest recording", "none saved yet", WARN)
+
+    if not offline and keys["GROQ_API_KEY"]:
+        print("\nGrammar fixer")
+        from cleanup import GroqCleaner, looks_like_light_edit
+        names = cfg["model"].get("dictionary") or []
+        groq = GroqCleaner(murmur.api_key("GROQ_API_KEY"),
+                           cfg["cleanup"].get("groq_model", "qwen/qwen3.8-27b"),
+                           None, lambda *_: None, names)
+        groq.warm()
+        for label, lang, sample in (
+            ("names (EN)", "en", "clawed said super bot needs to fix the to do list before we ship to malaga and arnhem"),
+            ("dutch (NL)", "nl", "eh kun je dat even voor me regelen want ik heb er vandaag nou ja geen tijd voor"),
+        ):
+            t = time.monotonic()
+            out = groq.fix(sample, language=lang)
+            ok = looks_like_light_edit(sample, out, names)
+            if label.startswith("names"):
+                ok = ok and "Claude" in out and "SuperBot" in out
+            elif label.startswith("dutch"):
+                ok = ok and murmur.text_language(out) == "nl"
+            line(label, f"{time.monotonic() - t:.2f}s  {out[:60]!r}", OK if ok else BAD)
+
+    takes = last_dictations()
+    print("\nYour last dictations (from the log)")
+    if not takes:
+        print("  none yet — hold Right Option, say a sentence, let go")
+    for take in takes:
+        print("  " + take.replace("[murmur] ", "", 1))
+
+    print()
+    if problems:
+        print(f"{len(problems)} thing(s) to look at:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1
+    print("Everything looks right.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

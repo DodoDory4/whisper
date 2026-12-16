@@ -1,0 +1,18 @@
+MURMUR — praten in plaats van typen (werkt offline, alles blijft op je Mac)
+
+INSTALLEREN (één keer, ±15 minuten, wifi nodig)
+1. Pak Murmur.zip uit (dubbelklik).
+2. Open Terminal (Cmd+Spatie, typ "Terminal", Enter).
+3. Typ:  bash   (met een spatie erachter)
+4. Sleep het bestand install.sh uit de Murmur-map in het Terminal-venster en druk op Enter.
+5. Volg de stappen. Vraagt hij om je wachtwoord: typ het (je ziet niets verschijnen, dat is normaal) en Enter.
+6. Bij "Permissions": zet Murmur AAN bij "Toegankelijkheid" en bij "Invoermonitoring".
+   Vraagt hij om de microfoon: klik Sta toe.
+
+GEBRUIKEN
+1. Klik waar je wilt typen (WhatsApp, mail, notities...).
+2. Houd de RECHTER Option-toets (⌥) ingedrukt en praat.
+3. Laat los. Na ±2 seconden staat de tekst er.
+
+Menubalk 🎙: kies Nederlands / English / Auto, of zet "Fix grammar & typos" uit (dan sneller).
+Murmur start vanzelf als je Mac opstart.
