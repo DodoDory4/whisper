@@ -1,4 +1,4 @@
-# Murmur
+# Whisper
 
 Hold a key, talk, and the words appear wherever your cursor is — Claude, ChatGPT, your editor, anywhere.
 
@@ -16,7 +16,7 @@ Everything runs on this Mac. No account, no API key, no audio leaves the machine
 2. Paste this line and press Return:
 
    ```bash
-   cd ~/Documents/deepseek-harness/default-workspace/murmur
+   cd ~/Documents/deepseek-harness/default-workspace/whisper
    ```
 
 3. Paste this and press Return:
@@ -29,18 +29,18 @@ Everything runs on this Mac. No account, no API key, no audio leaves the machine
 
 ## Step 2 — Allow permissions (once)
 
-macOS blocks dictation tools until you approve them. The app that needs approval is **your terminal app**, not Murmur itself.
+macOS blocks dictation tools until you approve them. The app that needs approval is **your terminal app**, not Whisper itself.
 
 1. Run the checker:
 
    ```bash
-   ./murmur --doctor
+   ./whisper --doctor
    ```
 
 2. It names the app to authorize on the `run from` line. Open **System Settings → Privacy & Security** and add that app to both:
 
-   - **Accessibility** — lets Murmur press ⌘V for you
-   - **Input Monitoring** — lets Murmur hear the hotkey from any app
+   - **Accessibility** — lets Whisper press ⌘V for you
+   - **Input Monitoring** — lets Whisper hear the hotkey from any app
 
    In each pane: click **+**, pick your terminal in *Applications → Utilities*, enable the switch.
 
@@ -51,8 +51,8 @@ macOS blocks dictation tools until you approve them. The app that needs approval
 5. Verify:
 
    ```bash
-   cd ~/Documents/deepseek-harness/default-workspace/murmur
-   ./murmur --doctor
+   cd ~/Documents/deepseek-harness/default-workspace/whisper
+   ./whisper --doctor
    ```
 
    You want `keyboard: granted`, `mic test: captured …`, and `ok`.
@@ -62,7 +62,7 @@ macOS blocks dictation tools until you approve them. The app that needs approval
 1. Start it and leave the window open:
 
    ```bash
-   ./murmur
+   ./whisper
    ```
 
 2. Click into any text field — the Claude chat box works.
@@ -105,9 +105,9 @@ If the *first* run feels slow, that's the one-time compile. If it's slow **every
 
 ## Troubleshooting
 
-**"murmur is already running"** — another copy is in a different window. Close it, or `pkill -f murmur.py`.
+**"whisper is already running"** — another copy is in a different window. Close it, or `pkill -f whisper.py`.
 
-**Nothing happens when I hold ⌥** — Accessibility or Input Monitoring is missing, or you didn't restart the terminal after granting. `./murmur --doctor` shows it.
+**Nothing happens when I hold ⌥** — Accessibility or Input Monitoring is missing, or you didn't restart the terminal after granting. `./whisper --doctor` shows it.
 
 **Text isn't pasted but the transcript appears in the window** — Accessibility is off, or the focused app refuses synthetic paste. Set `paste = false` and copy from the window.
 
@@ -117,14 +117,14 @@ If the *first* run feels slow, that's the one-time compile. If it's slow **every
 
 **Wrong words / names** — add them to `dictionary` in `config.toml`; they're fed to the model as context.
 
-**⌥ types special characters while dictating** — hold ⌥ *alone* to talk. If a shortcut fires mid-recording, Murmur cancels instead of recording it. For zero interference use `trigger = "fn"` (turn off *Press 🌐 to* in Keyboard settings) or an `f13`-style key.
+**⌥ types special characters while dictating** — hold ⌥ *alone* to talk. If a shortcut fires mid-recording, Whisper cancels instead of recording it. For zero interference use `trigger = "fn"` (turn off *Press 🌐 to* in Keyboard settings) or an `f13`-style key.
 
 ## Files
 
 | | |
 | --- | --- |
-| `murmur` | launcher |
-| `murmur.py` | the wrapper: hotkey, recorder, whisper client, paste |
+| `whisper` | launcher |
+| `whisper.py` | the wrapper: hotkey, recorder, speech-to-text client, paste |
 | `config.toml` | your settings |
 | `setup.sh` | installs engine + model + Python env |
 | `models/` | Whisper weights (547 MB) |
@@ -132,4 +132,4 @@ If the *first* run feels slow, that's the one-time compile. If it's slow **every
 
 ## On-screen indicator
 
-While you hold the hotkey, a small pill appears at the bottom of the screen: red dot and moving bars = talk now; amber "Transcribing…" = wait for the paste. Set `hud = false` under `[ui]` in `config.toml` to hide it. Preview it with `./murmur --hud-demo`.
+While you hold the hotkey, a small pill appears at the bottom of the screen: red dot and moving bars = talk now; amber "Transcribing…" = wait for the paste. Set `hud = false` under `[ui]` in `config.toml` to hide it. Preview it with `./whisper --hud-demo`.

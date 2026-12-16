@@ -1,4 +1,4 @@
-# Murmur 2.0 settings. Edit, then restart Murmur.
+# Whisper 2.0 settings. Edit, then restart Whisper.
 
 [model]
 engine = "parakeet"                               # parakeet = local M4 GPU (~0.1s), elevenlabs = Opus cloud, local = Whisper
@@ -8,7 +8,7 @@ keep_loaded = true
 language = "en"                                   # switch in the menu bar (English / Nederlands)
 threads = 4
 live_chunking = true                              # transcribe pauses in the background during long takes
-dictionary = ["Malaga", "Arnhem", "Claude", "SuperBot", "Murmur"]
+dictionary = ["Malaga", "Arnhem", "Claude", "SuperBot", "Whisper"]
 
 [cleanup]
 enabled = true

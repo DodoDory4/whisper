@@ -28,4 +28,4 @@ fi
 
 echo
 echo "[setup] done"
-.venv/bin/python murmur.py --doctor || true
+.venv/bin/python whisper.py --doctor || true

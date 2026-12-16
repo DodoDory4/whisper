@@ -2,6 +2,9 @@
 models/
 __pycache__/
 *.pyc
+.whisper.lock
+.whisper-state.json
+whisper.log
 .murmur.lock
 .murmur-state.json
 murmur.log

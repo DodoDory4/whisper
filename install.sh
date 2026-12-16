@@ -1,23 +1,23 @@
 #!/bin/bash
-# Murmur installer for a new Mac. Run it once in Terminal:   bash install.sh
-# It installs the engine, downloads the models (~3.4 GB), builds Murmur.app,
-# walks through the macOS permissions and makes Murmur start at login.
+# Whisper installer for a new Mac. Run it once in Terminal:   bash install.sh
+# It installs the engine, downloads the models (~3.4 GB), builds Whisper.app,
+# walks through the macOS permissions and makes Whisper start at login.
 set -euo pipefail
 
 say_step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 ask_enter() { read -r -p "   $1 Press Enter to continue… " _ </dev/tty; }
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
-DEST="$HOME/Murmur"
-LABEL="com.murmur.dictation"
+DEST="$HOME/Whisper"
+LABEL="com.whisper.dictation"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-APP="$HOME/Applications/Murmur.app"
-LOG="$HOME/Library/Logs/murmur.log"
+APP="$HOME/Applications/Whisper.app"
+LOG="$HOME/Library/Logs/whisper.log"
 
 # ---------------------------------------------------------------- checks
 say_step "1/7  Checking this Mac"
 if [ "$(uname -m)" != "arm64" ]; then
-  echo "   This Mac has an Intel chip. Murmur works, but Dutch will be slow (5-10 s per take)."
+  echo "   This Mac has an Intel chip. Whisper works, but Dutch will be slow (5-10 s per take)."
   ask_enter "Continue anyway?"
 fi
 mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
@@ -28,12 +28,12 @@ fi
 
 # Stop an older copy first (re-running the installer is safe).
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-pkill -f "$DEST/murmur.py" 2>/dev/null || true
+pkill -f "$DEST/whisper.py" 2>/dev/null || true
 
-# Copy Murmur to a fixed place (not Downloads).
+# Copy Whisper to a fixed place (not Downloads).
 if [ "$SRC" != "$DEST" ]; then
   mkdir -p "$DEST"
-  rsync -a --exclude ".venv" --exclude ".clips" --exclude ".bench" --exclude ".murmur.lock" \
+  rsync -a --exclude ".venv" --exclude ".clips" --exclude ".bench" --exclude ".whisper.lock" \
         --exclude "__pycache__" "$SRC/" "$DEST/"
 fi
 cd "$DEST"
@@ -75,17 +75,17 @@ if [ "$mem_gb" -ge 8 ]; then
 fi
 
 # First install: start in Dutch. Later runs keep whatever was picked in the menu.
-if [ ! -f .murmur-state.json ]; then
+if [ ! -f .whisper-state.json ]; then
   if [ "$mem_gb" -ge 8 ]; then
-    echo '{"language": "nl"}' > .murmur-state.json
+    echo '{"language": "nl"}' > .whisper-state.json
   else
-    echo '{"language": "nl", "cleanup": false}' > .murmur-state.json
+    echo '{"language": "nl", "cleanup": false}' > .whisper-state.json
   fi
 fi
 
 # ---------------------------------------------------------------- app
-say_step "5/7  Building Murmur.app"
-if [ ! -x "$APP/Contents/MacOS/Murmur" ]; then
+say_step "5/7  Building Whisper.app"
+if [ ! -x "$APP/Contents/MacOS/Whisper" ]; then
   # Built once only: rebuilding can make macOS forget the permissions.
   xcode-select -p >/dev/null 2>&1 || { echo "   Installing Apple's command line tools…"; xcode-select --install; ask_enter "When that install has finished,"; }
   ./app/build.sh
@@ -96,10 +96,10 @@ fi
 # ---------------------------------------------------------------- permissions
 say_step "6/7  Permissions (only once)"
 cat <<'TXT'
-   Murmur needs two switches in System Settings. A Settings window and a
-   Finder window with Murmur in it will open now.
+   Whisper needs two switches in System Settings. A Settings window and a
+   Finder window with Whisper in it will open now.
 
-   1. In "Accessibility": click +, pick Murmur (in your Applications folder
+   1. In "Accessibility": click +, pick Whisper (in your Applications folder
       inside your home folder), make sure its switch is ON.
    2. Click "Input Monitoring" in the list on the left and do the same.
 TXT
@@ -107,9 +107,9 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibil
 open -R "$APP"
 ask_enter "When both switches are ON,"
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
-ask_enter "Double-check Input Monitoring shows Murmur ON."
+ask_enter "Double-check Input Monitoring shows Whisper ON."
 
-echo "   Starting Murmur once. If it asks for the microphone, click Allow."
+echo "   Starting Whisper once. If it asks for the microphone, click Allow."
 : > "$LOG"
 open "$APP"
 for _ in $(seq 1 90); do
@@ -118,15 +118,15 @@ for _ in $(seq 1 90); do
   grep -q "no keyboard access" "$LOG" 2>/dev/null && break
 done
 if grep -q "no keyboard access" "$LOG"; then
-  echo "   Murmur still has no keyboard access. Check both switches, then run this installer again."
+  echo "   Whisper still has no keyboard access. Check both switches, then run this installer again."
   exit 1
 fi
 ask_enter "If a microphone question popped up, click Allow."
-pkill -TERM -f "$DEST/murmur.py" 2>/dev/null || true
+pkill -TERM -f "$DEST/whisper.py" 2>/dev/null || true
 sleep 3
 
 # ---------------------------------------------------------------- autostart
-say_step "7/7  Start Murmur automatically at login"
+say_step "7/7  Start Whisper automatically at login"
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -134,7 +134,7 @@ cat > "$PLIST" <<PLISTEOF
 <plist version="1.0">
 <dict>
 	<key>Label</key><string>$LABEL</string>
-	<key>ProgramArguments</key><array><string>$APP/Contents/MacOS/Murmur</string></array>
+	<key>ProgramArguments</key><array><string>$APP/Contents/MacOS/Whisper</string></array>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 	<key>ThrottleInterval</key><integer>30</integer>
@@ -149,10 +149,10 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 for _ in $(seq 1 90); do sleep 1; tail -3 "$LOG" | grep -q "ready" && break; done
 
 if tail -5 "$LOG" | grep -q "ready"; then
-  printf '\n\033[1mMurmur is ready.\033[0m\n'
+  printf '\n\033[1mWhisper is ready.\033[0m\n'
   echo "   Hold the RIGHT Option key (⌥), speak, let go. The text is typed where your cursor is."
   echo "   Menu bar 🎙: switch Nederlands / English / Auto, or turn the grammar fixer off."
 else
-  echo "   Murmur did not report ready. Last lines of the log:"
+  echo "   Whisper did not report ready. Last lines of the log:"
   tail -15 "$LOG"
 fi

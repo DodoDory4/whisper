@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Murmur self-test. Read-only: benchmarks the live pipeline, changes nothing.
+"""Whisper self-test. Read-only: benchmarks the live pipeline, changes nothing.
 
     ./selftest            full check (tests local Parakeet + Groq + Dutch)
     ./selftest --offline  only config + process checks, no network
@@ -16,8 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 VENV = ROOT / ".venv" / "bin" / "python"
-if VENV.exists() and Path(sys.executable) != VENV and not os.environ.get("MURMUR_SELFTEST"):
-    os.environ["MURMUR_SELFTEST"] = "1"
+if VENV.exists() and Path(sys.executable) != VENV and not os.environ.get("WHISPER_SELFTEST"):
+    os.environ["WHISPER_SELFTEST"] = "1"
     os.execv(str(VENV), [str(VENV), str(Path(__file__).resolve()), *sys.argv[1:]])
 sys.path.insert(0, str(ROOT))
 
@@ -32,16 +32,16 @@ def line(label: str, value: str, status: str = OK) -> None:
 
 
 def app_pids() -> list[int]:
-    out = subprocess.run(["pgrep", "-f", "murmur.py"], capture_output=True, text=True).stdout
+    out = subprocess.run(["pgrep", "-f", "whisper.py"], capture_output=True, text=True).stdout
     return [int(p) for p in out.split()]
 
 
 def last_dictations(count: int = 8) -> list[str]:
-    log = Path.home() / "Library" / "Logs" / "murmur.log"
+    log = Path.home() / "Library" / "Logs" / "whisper.log"
     if not log.exists():
         return []
     takes = [l.rstrip() for l in log.read_text(errors="replace").splitlines()
-             if re.match(r"\[murmur\] \d+\.\d+s ", l)]
+             if re.match(r"\[whisper\] \d+\.\d+s ", l)]
     return takes[-count:]
 
 
@@ -63,13 +63,13 @@ def newest_clip(min_seconds: float = 0.0) -> Path | None:
 
 def main() -> int:
     offline = "--offline" in sys.argv
-    print("Murmur self-test — read-only, changes nothing\n")
+    print("Whisper self-test — read-only, changes nothing\n")
 
-    import murmur
-    cfg = murmur.load_config()
+    import whisper
+    cfg = whisper.load_config()
     print("Setup")
     pids = app_pids()
-    line("app running", f"yes (pid {pids[0]})" if pids else "not running — start it with ./murmur",
+    line("app running", f"yes (pid {pids[0]})" if pids else "not running — start it with ./whisper",
          OK if pids else BAD)
     stt = cfg["model"].get("engine", "parakeet")
     per_lang = cfg["model"].get("per_language_engine") or {}
@@ -82,7 +82,7 @@ def main() -> int:
     fix = cfg["cleanup"].get("engine", "groq")
     fmodel = cfg["cleanup"].get("groq_model", "qwen/qwen3.8-27b") if fix == "groq" else cfg["cleanup"].get("claude_model", "")
     line("grammar fixer", f"{fix} · {fmodel}")
-    keys = {name: bool(murmur.api_key(name)) for name in ("ELEVENLABS_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY")}
+    keys = {name: bool(whisper.api_key(name)) for name in ("ELEVENLABS_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY")}
     line("keys", "  ".join(f"{k.split('_')[0].lower()} {'yes' if v else 'no'}" for k, v in keys.items()))
 
     clip = newest_clip(1.5)
@@ -95,7 +95,7 @@ def main() -> int:
         print("\nGrammar fixer")
         from cleanup import GroqCleaner, looks_like_light_edit
         names = cfg["model"].get("dictionary") or []
-        groq = GroqCleaner(murmur.api_key("GROQ_API_KEY"),
+        groq = GroqCleaner(whisper.api_key("GROQ_API_KEY"),
                            cfg["cleanup"].get("groq_model", "qwen/qwen3.8-27b"),
                            None, lambda *_: None, names)
         groq.warm()
@@ -109,7 +109,7 @@ def main() -> int:
             if label.startswith("names"):
                 ok = ok and "Claude" in out and "SuperBot" in out
             elif label.startswith("dutch"):
-                ok = ok and murmur.text_language(out) == "nl"
+                ok = ok and whisper.text_language(out) == "nl"
             line(label, f"{time.monotonic() - t:.2f}s  {out[:60]!r}", OK if ok else BAD)
 
     takes = last_dictations()
@@ -117,7 +117,7 @@ def main() -> int:
     if not takes:
         print("  none yet — hold Right Option, say a sentence, let go")
     for take in takes:
-        print("  " + take.replace("[murmur] ", "", 1))
+        print("  " + take.replace("[whisper] ", "", 1))
 
     print()
     if problems:

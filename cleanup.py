@@ -228,7 +228,7 @@ class _KeepAliveClient:
 
     def post_json(self, path: str, payload: dict, headers: dict) -> tuple[int, dict]:
         body = json.dumps(payload).encode("utf-8")
-        req_headers = {"Content-Type": "application/json", "User-Agent": "murmur/2", **headers}
+        req_headers = {"Content-Type": "application/json", "User-Agent": "whisper/2", **headers}
         for attempt in (1, 2):
             with self.lock:
                 try:

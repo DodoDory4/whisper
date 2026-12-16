@@ -1,4 +1,4 @@
-"""Tiny floating pill at the bottom of the screen that shows Murmur's state.
+"""Tiny floating pill at the bottom of the screen that shows Whisper's state.
 
 listening  -> red pulsing dot + live mic level bars + "Listening"
 working    -> amber dot + wave + "Transcribing…"
@@ -27,6 +27,7 @@ from AppKit import (
 W, H = 194, 38
 BARS = 7
 LABELS = {"listening": "Listening", "working": "Transcribing…"}
+_WAKE_SUBTYPE = 0x4D55  # "MU" — internal wakeup event for pump()
 
 
 def ensure_app():
@@ -44,7 +45,10 @@ def pump(app, timeout: float) -> None:
         AppKit.NSDefaultRunLoopMode,
         True,
     )
-    if event is not None:
+    if event is not None and not (
+        event.type() == AppKit.NSEventTypeApplicationDefined
+        and event.subtype() == _WAKE_SUBTYPE
+    ):
         app.sendEvent_(event)
 
 
@@ -85,7 +89,7 @@ class MenuBar:
                 entry.setState_(AppKit.NSControlStateValueOn if is_on else AppKit.NSControlStateValueOff)
                 self.toggle_items[key] = entry
         menu.addItem_(AppKit.NSMenuItem.separatorItem())
-        self._add(menu, "Quit Murmur", "__quit__")
+        self._add(menu, "Quit Whisper", "__quit__")
         self.item.setMenu_(menu)
         self.show(current)
 
@@ -168,70 +172,132 @@ class _PillView(AppKit.NSView):
 class Hud:
     def __init__(self, level_source=None):
         """level_source: callable returning the current mic level 0..1 (any thread)."""
-        ensure_app()
-
-        style = AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel
-        panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, W, H), style, AppKit.NSBackingStoreBuffered, False
-        )
-        panel.setOpaque_(False)
-        panel.setBackgroundColor_(NSColor.clearColor())
-        panel.setHasShadow_(True)
-        panel.setLevel_(AppKit.NSStatusWindowLevel)
-        panel.setIgnoresMouseEvents_(True)
-        panel.setHidesOnDeactivate_(False)
-        panel.setCollectionBehavior_(
-            AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
-            | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
-            | AppKit.NSWindowCollectionBehaviorStationary
-        )
-        self.view = _PillView.alloc().initWithFrame_(NSMakeRect(0, 0, W, H))
-        panel.setContentView_(self.view)
-
-        self.panel = panel
+        self.app = ensure_app()
+        self.panel = None
+        self.view = None
         self.level_source = level_source or (lambda: 0.0)
         self.tag = ""                  # e.g. "EN" / "NL"
         self.want: str | None = None   # written by any thread
         self.shown: str | None = None  # main thread only
+        self._levels = [0.0] * BARS
+        self._last_sample = 0.0
+        self._panel_at = 0.0
 
     def set(self, mode: str | None) -> None:
+        if mode == self.want:
+            return
         self.want = mode
+        # Wake the main-thread pump() immediately instead of waiting up to 100 ms.
+        try:
+            ev = NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+                AppKit.NSEventTypeApplicationDefined, (0, 0), 0, 0, 0, None, _WAKE_SUBTYPE, 0, 0
+            )
+            if ev is not None:
+                self.app.postEvent_atStart_(ev, True)
+        except Exception:  # noqa: BLE001
+            pass
 
     @property
     def active(self) -> bool:
         return self.shown is not None or self.want is not None
 
+    def _create_panel(self) -> None:
+        # Build a fresh NSPanel on each appearance. Reusing a long-lived
+        # orderOut'd panel across native Full-Screen Spaces triggers a macOS
+        # WindowServer bug where the panel gets trapped on an inactive Space
+        # and orderFrontRegardless() renders invisibly off-space.
+        style = AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel
+        panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, W, H), style, AppKit.NSBackingStoreBuffered, False
+        )
+        panel.setReleasedWhenClosed_(False)
+        panel.setFloatingPanel_(True)
+        panel.setCanHide_(False)
+        panel.setOpaque_(False)
+        panel.setBackgroundColor_(NSColor.clearColor())
+        panel.setHasShadow_(True)
+        panel.setLevel_(AppKit.NSPopUpMenuWindowLevel)
+        panel.setIgnoresMouseEvents_(True)
+        panel.setHidesOnDeactivate_(False)
+        panel.setAnimationBehavior_(AppKit.NSWindowAnimationBehaviorNone)
+        panel.setCollectionBehavior_(
+            AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+            | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+            | AppKit.NSWindowCollectionBehaviorStationary
+            | AppKit.NSWindowCollectionBehaviorIgnoresCycle
+        )
+        view = _PillView.alloc().initWithFrame_(NSMakeRect(0, 0, W, H))
+        view.levels = list(self._levels)
+        panel.setContentView_(view)
+        self._place(panel)
+        panel.orderFrontRegardless()
+        self.panel = panel
+        self.view = view
+        self._panel_at = time.monotonic()
+
+    def _destroy_panel(self) -> None:
+        if self.panel is not None:
+            self.panel.orderOut_(None)
+            self.panel.close()
+            self.panel = None
+            self.view = None
+
     def tick(self) -> None:
         """Call often (~30 Hz) from the main thread."""
         mode = self.want
-        if mode != self.shown:
-            if mode is None:
-                self.panel.orderOut_(None)
-            else:
-                if self.shown is None:
-                    self.view.levels = [0.0] * BARS
-                    self._place()
-                self.panel.orderFrontRegardless()
-            self.shown = mode
         if mode is None:
+            if self.panel is not None or self.shown is not None:
+                self._destroy_panel()
+                self.shown = None
             return
+
+        now = time.monotonic()
+        if self.shown is None:
+            self._levels = [0.0] * BARS
+            self._last_sample = 0.0
+
+        # Create a fresh panel when showing, or rescue it if macOS dropped it
+        # off the active Space (e.g. user swiped Spaces mid-take).
+        needs_panel = self.panel is None
+        if not needs_panel and (now - self._panel_at) >= 0.25:
+            if not self.panel.isVisible() or not self.panel.isOnActiveSpace():
+                needs_panel = True
+
+        if needs_panel:
+            self._destroy_panel()
+            self._create_panel()
+        elif mode != self.shown:
+            self.panel.orderFrontRegardless()
+
+        self.shown = mode
         self.view.mode = mode
         self.view.tag = self.tag
-        self.view.phase = time.monotonic()
-        if mode == "listening":
+        self.view.phase = now
+        if mode == "listening" and (now - self._last_sample) >= (1 / 35):
             level = max(0.0, min(1.0, float(self.level_source())))
-            self.view.levels = self.view.levels[1:] + [level]
+            self._levels = self._levels[1:] + [level]
+            self.view.levels = self._levels
+            self._last_sample = now
         self.view.setNeedsDisplay_(True)
         self.panel.displayIfNeeded()
 
-    def _place(self) -> None:
+    def _place(self, panel) -> None:
+        screens = list(NSScreen.screens() or ())
+        if not screens:
+            return
         mouse = NSEvent.mouseLocation()
-        screen = NSScreen.mainScreen()
-        for candidate in NSScreen.screens():
-            if AppKit.NSMouseInRect(mouse, candidate.frame(), False):
+        screen = None
+        for candidate in screens:
+            f = candidate.frame()
+            if (
+                f.origin.x <= mouse.x <= f.origin.x + f.size.width
+                and f.origin.y <= mouse.y <= f.origin.y + f.size.height
+            ):
                 screen = candidate
                 break
+        if screen is None:
+            screen = NSScreen.mainScreen() or screens[0]
         area = screen.visibleFrame()
         x = area.origin.x + (area.size.width - W) / 2
         y = area.origin.y + 28
-        self.panel.setFrameOrigin_((x, y))
+        panel.setFrameOrigin_((x, y))

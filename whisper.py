@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Murmur — instant hold-to-talk dictation for macOS.
+Whisper — instant hold-to-talk dictation for macOS.
 
     STT     : Local Parakeet TDT 0.6B v3 (Metal GPU, ~0.1s) or Opus-compressed ElevenLabs Scribe
     Chunker : Transcribes completed pauses in the background during long takes (no length limit)
@@ -8,9 +8,9 @@ Murmur — instant hold-to-talk dictation for macOS.
     Output  : Direct HID typing (never touches clipboard)
 
 Usage:
-    ./murmur                 run the dictation daemon (hold Right Option to talk)
-    ./murmur --doctor        check permissions / model / microphone
-    ./murmur --file a.wav    transcribe an audio file instead of the mic
+    ./whisper                 run the dictation daemon (hold Right Option to talk)
+    ./whisper --doctor        check permissions / model / microphone
+    ./whisper --file a.wav    transcribe an audio file instead of the mic
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from CoreFoundation import (
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.toml"
-STATE_PATH = ROOT / ".murmur-state.json"
+STATE_PATH = ROOT / ".whisper-state.json"
 LANGUAGES = {"en": "English", "nl": "Nederlands"}
 TARGET_SAMPLE_RATE = 16000
 
@@ -123,7 +123,7 @@ DEFAULTS = {
 # --------------------------------------------------------------------------- #
 
 def log(msg: str) -> None:
-    print(f"[murmur] {msg}", flush=True)
+    print(f"[whisper] {msg}", flush=True)
 
 
 def merge(base: dict, override: dict) -> dict:
@@ -371,7 +371,7 @@ def ensure_microphone_access() -> None:
         AVF.AVCaptureDevice.requestAccessForMediaType_completionHandler_(media, lambda ok: done.set())
         log("asked macOS for microphone access — click Allow")
     elif status in (1, 2):
-        notify("Murmur can't hear you", "Turn on Murmur under Privacy & Security > Microphone.")
+        notify("Whisper can't hear you", "Turn on Whisper under Privacy & Security > Microphone.")
         open_settings("microphone")
 
 
@@ -446,11 +446,11 @@ def save_language(code: str) -> None:
 
 
 def acquire_lock():
-    handle = (ROOT / ".murmur.lock").open("w")
+    handle = (ROOT / ".whisper.lock").open("w")
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        raise SystemExit("murmur is already running — close the other window first")
+        raise SystemExit("whisper is already running — close the other window first")
     handle.write(str(os.getpid()))
     handle.flush()
     return handle
@@ -543,7 +543,7 @@ class Whisper:
     def transcribe_samples(self, samples: np.ndarray, language: str) -> str:
         if not self.available():
             raise RuntimeError("whisper-cli or model not available")
-        with tempfile.TemporaryDirectory(prefix="murmur-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="whisper-") as tmp:
             wav_path = Path(tmp) / "clip.wav"
             write_wav(wav_path, samples)
             if self.server is not None and self.server.poll() is None:
@@ -617,7 +617,7 @@ class Scribe:
         headers = {
             "xi-api-key": self.key,
             "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "User-Agent": "murmur/2",
+            "User-Agent": "whisper/2",
         }
         for attempt in (1, 2):
             with self.lock:
@@ -1062,13 +1062,14 @@ class Recorder:
 IDLE, RECORDING, BUSY = "idle", "recording", "busy"
 
 
-class Murmur:
+class WhisperApp:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.engines = Engines(cfg)
         self.recorder = Recorder()
         self.commands: queue.Queue[tuple[str, float]] = queue.Queue()
         self.state = IDLE
+        self._starting = False
         self.pressed_at = 0.0
         self.tap = None
         self._stopping = False
@@ -1111,7 +1112,7 @@ class Murmur:
 
         if not self._install_tap():
             log("no keyboard access — grant Accessibility + Input Monitoring")
-            notify("Murmur needs permission", "Grant Accessibility and Input Monitoring, then restart.")
+            notify("Whisper needs permission", "Grant Accessibility and Input Monitoring, then restart.")
             open_settings("accessibility")
             raise SystemExit(1)
         self.watchdog.start()
@@ -1141,7 +1142,10 @@ class Murmur:
                 busy = self.hud is not None and self.hud.active
                 ui.pump(self.app, 1 / 30 if busy else 0.1)
                 if self.hud is not None:
-                    self.hud.tick()
+                    try:
+                        self.hud.tick()
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"hud error: {exc}")
         finally:
             log("bye")
             self._remove_tap()
@@ -1213,7 +1217,7 @@ class Murmur:
         log(f"restarting: {why}")
         if self.hud is not None:
             self.hud.set(None)
-        notify("Murmur restarting", why, self.cfg)
+        notify("Whisper restarting", why, self.cfg)
         self._force_exit(0, 3)
 
     # -- watchdog ----------------------------------------------------------- #
@@ -1252,10 +1256,10 @@ class Murmur:
                         self.commands.put(("trigger_up", now))
                         asked_end_at = now
                 elif now - asked_end_at > 10:
-                    self._restart("Murmur got stuck while listening, so it is restarting.")
+                    self._restart("Whisper got stuck while listening, so it is restarting.")
                 busy_for = now - self.job_since if self.job_since else 0
                 if busy_for > MAX_BUSY_S:
-                    self._restart(f"Murmur was stuck working for {busy_for:.0f} s, so it is restarting.")
+                    self._restart(f"Whisper was stuck working for {busy_for:.0f} s, so it is restarting.")
             except Exception as exc:  # noqa: BLE001
                 log(f"watchdog error: {exc}")
 
@@ -1358,32 +1362,39 @@ class Murmur:
             except Exception as exc:  # noqa: BLE001
                 log(f"error: {exc}")
                 play(self.cfg, SOUND_ERROR)
-                notify("Murmur error", str(exc)[:120], self.cfg)
+                notify("Whisper error", str(exc)[:120], self.cfg)
                 self._cancel()
             self._show(self.state)
             if self.recorder.wedged:
-                self._restart("The microphone got stuck, so Murmur is restarting.")
+                self._restart("The microphone got stuck, so Whisper is restarting.")
 
     def _show(self, state: str) -> None:
         if self.hud is not None:
             busy = state == BUSY or self.jobs.unfinished_tasks > 0
-            self.hud.set("listening" if state == RECORDING else "working" if busy else None)
+            listening = state == RECORDING or self._starting
+            self.hud.set("listening" if listening else "working" if busy else None)
 
     def _begin(self, stamp: float) -> None:
         if self.state != IDLE:
             return
-        if not self.recorder.ready():
-            return
+        # Show the pill immediately on key press rather than waiting 150-350 ms
+        # for CoreAudio to finish closing/opening the microphone stream.
+        self._starting = True
+        self._show(RECORDING)
         try:
-            self.recorder.start()
-        except Exception as exc:  # noqa: BLE001
-            log(str(exc))
-            notify("Microphone unavailable", str(exc)[:120], self.cfg)
-            open_settings("microphone")
-            self.state = IDLE
-            return
-
-        self.state = RECORDING
+            if not self.recorder.ready():
+                return
+            try:
+                self.recorder.start()
+            except Exception as exc:  # noqa: BLE001
+                log(str(exc))
+                notify("Microphone unavailable", str(exc)[:120], self.cfg)
+                open_settings("microphone")
+                self.state = IDLE
+                return
+            self.state = RECORDING
+        finally:
+            self._starting = False
         self._show(RECORDING)
         self.pressed_at = stamp
         play(self.cfg, SOUND_START)
@@ -1432,7 +1443,7 @@ class Murmur:
             except Exception as exc:  # noqa: BLE001
                 log(f"error: {exc}")
                 play(self.cfg, SOUND_ERROR)
-                notify("Murmur error", str(exc)[:120], self.cfg)
+                notify("Whisper error", str(exc)[:120], self.cfg)
             finally:
                 self.job_since = None
                 self.jobs.task_done()
@@ -1568,7 +1579,7 @@ def host_app() -> str:
 def doctor(cfg: dict) -> int:
     from parakeet import find_libparakeet
     ok = True
-    print("\nmurmur doctor\n" + "=" * 40)
+    print("\nwhisper doctor\n" + "=" * 40)
     print(f"run from    : {host_app()}")
     lib = find_libparakeet()
     pmodel = Path(cfg["model"]["parakeet_path"])
@@ -1585,7 +1596,7 @@ def doctor(cfg: dict) -> int:
     print(f"keyboard    : {'granted' if keyboard else 'NOT granted'}")
     ok &= bool(keyboard)
     print("=" * 40)
-    print("ok" if ok else "fix the items above, then run ./murmur")
+    print("ok" if ok else "fix the items above, then run ./whisper")
     return 0 if ok else 1
 
 
@@ -1604,8 +1615,8 @@ def hud_demo() -> int:
 
 
 def main() -> int:
-    if not sys.stdout.isatty() and os.environ.get("MURMUR_NO_LOG") is None:
-        log_file = open(Path.home() / "Library" / "Logs" / "murmur.log", "a", buffering=1)
+    if not sys.stdout.isatty() and os.environ.get("WHISPER_NO_LOG") is None:
+        log_file = open(Path.home() / "Library" / "Logs" / "whisper.log", "a", buffering=1)
         sys.stdout = sys.stderr = log_file
     parser = argparse.ArgumentParser(description="instant hold-to-talk dictation")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
@@ -1639,7 +1650,7 @@ def main() -> int:
             paste_text(text, cfg)
         return 0
 
-    Murmur(cfg).run()
+    WhisperApp(cfg).run()
     return 0
 
 

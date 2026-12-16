@@ -1,0 +1,11 @@
+#!/bin/bash
+# Whisper launcher — sets up on first run, then starts the dictation daemon.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+if [ ! -x ".venv/bin/python" ]; then
+  echo "[whisper] first run — setting up"
+  ./setup.sh
+fi
+
+exec .venv/bin/python whisper.py "$@"
