@@ -293,7 +293,8 @@ def clean_transcript(text: str) -> str:
 TRIM_START_S = 0.04
 TRIM_END_S = 0.05
 FRAME = TARGET_SAMPLE_RATE // 50  # 20 ms
-MIN_VOICED_S = 0.1
+MIN_PEAK = 0.004
+MIN_RMS = 0.001
 
 HALLUCINATIONS = {
     "thanks for watching", "thank you for watching", "please subscribe",
@@ -301,15 +302,13 @@ HALLUCINATIONS = {
 }
 
 
-def voiced_seconds(audio: np.ndarray) -> float:
-    n = audio.size // FRAME
-    if n == 0:
-        return 0.0
-    frames = audio[: n * FRAME].reshape(n, FRAME)
-    rms = np.sqrt(np.mean(np.square(frames), axis=1))
-    floor = float(np.percentile(rms, 20))
-    voiced = rms > max(0.006, floor * 3.0)
-    return float(voiced.sum()) * FRAME / TARGET_SAMPLE_RATE
+def has_audio(audio: np.ndarray) -> bool:
+    """Reject only dead silence / muted mic; let Parakeet decide on noisy speech."""
+    if audio.size < FRAME * 5:
+        return False
+    if float(np.max(np.abs(audio))) < MIN_PEAK:
+        return False
+    return float(np.sqrt(np.mean(np.square(audio)))) >= MIN_RMS
 
 
 def normalize_audio(audio: np.ndarray) -> np.ndarray:
@@ -325,7 +324,7 @@ def prepare_audio(audio: np.ndarray) -> np.ndarray | None:
     if end - start < FRAME * 10:
         return None
     audio = audio[start:end]
-    if voiced_seconds(audio) < MIN_VOICED_S:
+    if not has_audio(audio):
         return None
     return normalize_audio(audio)
 
@@ -771,7 +770,7 @@ class LiveChunker:
                 if self._cancelled or self._failed:
                     continue
                 try:
-                    if voiced_seconds(seg) >= MIN_VOICED_S:
+                    if has_audio(seg):
                         txt = self.transcribe_fn(normalize_audio(seg))
                         if txt and not is_hallucination(txt):
                             self._results.append(txt)
@@ -806,8 +805,8 @@ class LiveChunker:
                     fval = float(val)
                     self._rms_history.append(fval)
                     if len(self._rms_history) % 25 == 0:
-                        self._noise_floor = max(0.004, float(np.percentile(self._rms_history[-250:], 20)))
-                    if fval > max(0.008, self._noise_floor * 3.0):
+                        self._noise_floor = max(0.004, float(np.percentile(self._rms_history[-250:], 10)))
+                    if fval > max(0.008, self._noise_floor * 1.6):
                         self._voiced_frames += 1
                         self._silent_frames = 0
                     else:
@@ -871,7 +870,7 @@ class LiveChunker:
             trim_end = int(TRIM_END_S * TARGET_SAMPLE_RATE)
             if tail.size > trim_end + FRAME * 10:
                 tail = tail[:-trim_end]
-                if voiced_seconds(tail) >= MIN_VOICED_S:
+                if has_audio(tail):
                     self._flushed += 1
                     self._queue.put(tail)
             count = self._flushed
