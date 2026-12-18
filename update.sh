@@ -1,18 +1,47 @@
 #!/bin/bash
 # Auto-update, run every 6 hours by the com.whisper.update LaunchAgent (made by install.sh).
-# Pulls the newest Whisper from GitHub, fetches new packages/models, restarts Whisper.
+# Pulls the newest Whisper from GitHub, fetches new packages/models and restarts Whisper.
+# If the new version doesn't start, it rolls back and skips that version.
 # Does nothing when already up to date. Log: ~/Library/Logs/whisper-update.log
 set -euo pipefail
-main() {  # in a function so bash has read the whole file before git pull changes it
+LOG="$HOME/Library/Logs/whisper.log"
+LABEL="gui/$(id -u)/com.whisper.dictation"
+
+restart_ok() {  # restart Whisper and wait up to 90 s for a fresh "ready —" line
+  local start
+  start=$( [ -f "$LOG" ] && wc -c < "$LOG" || echo 0)
+  launchctl kickstart -k "$LABEL"
+  for _ in $(seq 1 90); do
+    sleep 1
+    tail -c +"$((start + 1))" "$LOG" 2>/dev/null | grep -q "ready —" && return 0
+  done
+  return 1
+}
+
+main() {  # in a function so bash has read the whole file before git changes it
   cd "$(dirname "$0")"
-  local before
-  before=$(git rev-parse HEAD)
-  git pull -q --ff-only
-  [ "$(git rev-parse HEAD)" != "$before" ] || [ "${1:-}" = "--force" ] || exit 0
-  echo "$(date '+%F %T') updating $(git rev-parse --short "$before") -> $(git rev-parse --short HEAD)"
-  bash deps.sh
-  launchctl kickstart -k "gui/$(id -u)/com.whisper.dictation"
-  echo "$(date '+%F %T') updated and restarted"
+  local applied bad target
+  applied=$(cat .git/whisper-applied 2>/dev/null || git rev-parse HEAD)
+  bad=$(cat .git/whisper-bad 2>/dev/null || true)
+  git fetch -q origin
+  target=$(git rev-parse "@{u}")
+  if [ "${1:-}" != "--force" ]; then
+    [ "$target" != "$applied" ] || exit 0
+    [ "$target" != "$bad" ] || exit 0
+  fi
+  echo "$(date '+%F %T') updating $(git rev-parse --short "$applied") -> $(git rev-parse --short "$target")"
+  git merge -q --ff-only "$target"
+  bash deps.sh  # if this fails (no wifi), the next run tries again
+  if restart_ok; then
+    echo "$target" > .git/whisper-applied
+    echo "$(date '+%F %T') updated and restarted"
+  else
+    echo "$(date '+%F %T') new version did not start; back to $(git rev-parse --short "$applied")"
+    echo "$target" > .git/whisper-bad
+    git reset -q --hard "$applied"
+    restart_ok || true
+    exit 1
+  fi
 }
 main "$@"
 exit

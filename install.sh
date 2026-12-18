@@ -7,7 +7,9 @@
 set -euo pipefail
 
 say_step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
-ask_enter() { read -r -p "   $1 Press Enter to continue… " _ </dev/tty; }
+# Without a terminal (e.g. run by a coding agent) the installer never waits for Enter.
+HAVE_TTY=no; { : </dev/tty; } 2>/dev/null && HAVE_TTY=yes
+ask_enter() { if [ "$HAVE_TTY" = yes ]; then read -r -p "   $1 Press Enter to continue… " _ </dev/tty; fi; }
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST="$HOME/Whisper"
@@ -31,10 +33,10 @@ fi
 # Stop an older copy first (re-running the installer is safe).
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 pkill -f "$DEST/whisper.py" 2>/dev/null || true
-# Old name "Murmur": stop it and remove its app + autostart (its models are reused below).
+# Old name "Murmur": stop it for now. It is only removed once Whisper works (end of this script),
+# so a failed install leaves Murmur in place (it comes back at the next login).
 launchctl bootout "gui/$(id -u)/com.murmur.dictation" 2>/dev/null || true
 pkill -f "$HOME/Murmur/murmur.py" 2>/dev/null || true
-rm -rf "$HOME/Applications/Murmur.app" "$HOME/Library/LaunchAgents/com.murmur.dictation.plist"
 
 # Copy Whisper to a fixed place (not Downloads).
 if [ "$SRC" != "$DEST" ]; then
@@ -43,13 +45,12 @@ if [ "$SRC" != "$DEST" ]; then
         --exclude "__pycache__" "$SRC/" "$DEST/"
 fi
 cd "$DEST"
-# Reuse models from an old Murmur install, then move that old folder to the Trash.
-if [ -d "$HOME/Murmur" ]; then
+# Reuse models from an old Murmur install (APFS clone: no extra disk space).
+if [ -d "$HOME/Murmur/models" ]; then
   mkdir -p models
   for f in "$HOME/Murmur/models/"*; do
-    if [ -f "$f" ] && [ ! -e "models/$(basename "$f")" ]; then mv "$f" models/; fi
+    if [ -f "$f" ] && [ ! -e "models/$(basename "$f")" ]; then cp -c "$f" models/ || cp "$f" models/; fi
   done
-  mv "$HOME/Murmur" "$HOME/.Trash/Murmur-old-$(date +%s)"
 fi
 # This Mac's own settings (not in git, so updates never clash with them).
 if [ ! -f config.local.toml ]; then
@@ -105,19 +106,25 @@ ask_enter "When both switches are ON,"
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
 ask_enter "Double-check Input Monitoring shows Whisper ON."
 
-echo "   Starting Whisper once. If it asks for the microphone, click Allow."
-: > "$LOG"
-open "$APP"
-for _ in $(seq 1 90); do
+echo "   Starting Whisper. If it asks for the microphone, click Allow."
+for try in $(seq 1 30); do  # retries every ~20 s for up to 10 minutes until both switches are ON
+  : > "$LOG"
+  open --env WHISPER_INSTALLING=1 "$APP"
+  for _ in $(seq 1 20); do
+    sleep 1
+    grep -qE "ready —|no keyboard access" "$LOG" 2>/dev/null && break
+  done
+  grep -q "ready —" "$LOG" && break
+  [ "$try" = 1 ] && echo "   Waiting until Whisper is ON in both Accessibility and Input Monitoring…"
+  pkill -TERM -f "$DEST/whisper.py" 2>/dev/null || true
   sleep 1
-  grep -q "ready" "$LOG" 2>/dev/null && break
-  grep -q "no keyboard access" "$LOG" 2>/dev/null && break
 done
-if grep -q "no keyboard access" "$LOG"; then
+if ! grep -q "ready —" "$LOG"; then
   echo "   Whisper still has no keyboard access. Check both switches, then run this installer again."
+  tail -5 "$LOG"
   exit 1
 fi
-ask_enter "If a microphone question popped up, click Allow."
+if [ "$HAVE_TTY" = yes ]; then ask_enter "If a microphone question popped up, click Allow."; else sleep 20; fi
 pkill -TERM -f "$DEST/whisper.py" 2>/dev/null || true
 sleep 3
 
@@ -141,6 +148,7 @@ cat > "$PLIST" <<PLISTEOF
 </dict>
 </plist>
 PLISTEOF
+: > "$LOG"
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
 # Auto-update from GitHub every 6 hours (only for a git checkout).
@@ -148,6 +156,7 @@ UPLABEL="com.whisper.update"
 UPPLIST="$HOME/Library/LaunchAgents/$UPLABEL.plist"
 launchctl bootout "gui/$(id -u)/$UPLABEL" 2>/dev/null || true
 if [ -d "$DEST/.git" ]; then
+  git rev-parse HEAD > .git/whisper-applied  # update.sh: this version is installed and working
   cat > "$UPPLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -166,12 +175,18 @@ PLISTEOF
   launchctl bootstrap "gui/$(id -u)" "$UPPLIST"
   echo "   Auto-update is on (checks GitHub every 6 hours)."
 fi
-for _ in $(seq 1 90); do sleep 1; tail -3 "$LOG" | grep -q "ready" && break; done
+for _ in $(seq 1 90); do sleep 1; grep -q "ready —" "$LOG" && break; done
 
-if tail -5 "$LOG" | grep -q "ready"; then
+if grep -q "ready —" "$LOG"; then
+  # Whisper works: now remove the old Murmur install for good.
+  rm -rf "$HOME/Applications/Murmur.app" "$HOME/Library/LaunchAgents/com.murmur.dictation.plist"
+  if [ -d "$HOME/Murmur" ]; then
+    old="Murmur-old-$(date +%s)"
+    mv "$HOME/Murmur" "$HOME/.Trash/$old" 2>/dev/null || mv "$HOME/Murmur" "$HOME/$old"
+  fi
   printf '\n\033[1mWhisper is ready.\033[0m\n'
   echo "   Hold the RIGHT Option key (⌥), speak, let go. The text is typed where your cursor is."
-  echo "   Menu bar 🎙: Auto (English / Nederlands) by default; you can pin one language or turn the grammar fixer off."
+  echo "   Menu bar 🎙: Auto (English / Nederlands) by default, or pin one language."
 else
   echo "   Whisper did not report ready. Last lines of the log:"
   tail -15 "$LOG"

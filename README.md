@@ -18,11 +18,11 @@ The installer sets up Homebrew, the engine and the models, builds `~/Application
 
 ## Updates
 
-Installs made this way update themselves: every 6 hours `update.sh` pulls the newest version from GitHub, downloads any new model and restarts Whisper. Log: `~/Library/Logs/whisper-update.log`. Update right now: `bash ~/Whisper/update.sh`.
+Installs made this way update themselves: every 6 hours `update.sh` pulls the newest version from GitHub, downloads any new model and restarts Whisper. If the new version doesn't start, it goes back to the previous one and skips that version. Changes to Homebrew packages, `app/` or the LaunchAgents need `install.sh` again. Log: `~/Library/Logs/whisper-update.log`. Update right now: `bash ~/Whisper/update.sh`.
 
 ## Settings
 
-- Menu bar 🎙: Auto (English / Nederlands), pin one language, or turn the grammar fixer off.
+- Menu bar 🎙: Auto (English / Nederlands), or pin one language.
 - `config.toml`: shared defaults (hotkey, dictionary of names, pill on/off). Put this Mac's own changes in `config.local.toml` instead; it is not in git, so updates never overwrite it.
 - Logs: `~/Library/Logs/whisper.log`.
 

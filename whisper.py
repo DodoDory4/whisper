@@ -1114,8 +1114,9 @@ class WhisperApp:
 
         if not self._install_tap():
             log("no keyboard access — grant Accessibility + Input Monitoring")
-            notify("Whisper needs permission", "Grant Accessibility and Input Monitoring, then restart.")
-            open_settings("accessibility")
+            if not os.environ.get("WHISPER_INSTALLING"):  # install.sh retries quietly while she flips the switches
+                notify("Whisper needs permission", "Grant Accessibility and Input Monitoring, then restart.")
+                open_settings("accessibility")
             raise SystemExit(1)
         try:
             import ctypes as _ct
