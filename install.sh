@@ -1,7 +1,9 @@
 #!/bin/bash
-# Whisper installer for a new Mac. Run it once in Terminal:   bash install.sh
-# It installs the engine, downloads the models (~3.4 GB), builds Whisper.app,
-# walks through the macOS permissions and makes Whisper start at login.
+# Whisper installer for a new Mac. Run it once in Terminal:
+#   git clone https://github.com/DodoDory4/whisper.git ~/Whisper && bash ~/Whisper/install.sh
+# It installs the engine, downloads the models (~3.5 GB), builds Whisper.app,
+# walks through the macOS permissions, makes Whisper start at login and keeps it
+# up to date from GitHub. Re-running it is safe. It also replaces an old "Murmur" install.
 set -euo pipefail
 
 say_step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
@@ -29,6 +31,10 @@ fi
 # Stop an older copy first (re-running the installer is safe).
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 pkill -f "$DEST/whisper.py" 2>/dev/null || true
+# Old name "Murmur": stop it and remove its app + autostart (its models are reused below).
+launchctl bootout "gui/$(id -u)/com.murmur.dictation" 2>/dev/null || true
+pkill -f "$HOME/Murmur/murmur.py" 2>/dev/null || true
+rm -rf "$HOME/Applications/Murmur.app" "$HOME/Library/LaunchAgents/com.murmur.dictation.plist"
 
 # Copy Whisper to a fixed place (not Downloads).
 if [ "$SRC" != "$DEST" ]; then
@@ -37,8 +43,23 @@ if [ "$SRC" != "$DEST" ]; then
         --exclude "__pycache__" "$SRC/" "$DEST/"
 fi
 cd "$DEST"
-# Dutch-friendly grammar fixer (tested 25 Nov: fixes dt-mistakes, never rejected).
-sed -i '' 's|^model = "models/qwen2.5-3b-instruct-q4_k_m.gguf"|model = "models/gemma-3-4b-it-Q4_K_M.gguf"|' config.toml
+# Reuse models from an old Murmur install, then move that old folder to the Trash.
+if [ -d "$HOME/Murmur" ]; then
+  mkdir -p models
+  for f in "$HOME/Murmur/models/"*; do
+    if [ -f "$f" ] && [ ! -e "models/$(basename "$f")" ]; then mv "$f" models/; fi
+  done
+  mv "$HOME/Murmur" "$HOME/.Trash/Murmur-old-$(date +%s)"
+fi
+# This Mac's own settings (not in git, so updates never clash with them).
+if [ ! -f config.local.toml ]; then
+  if [ "$mem_gb" -ge 8 ]; then
+    # Dutch-friendly offline grammar fixer (tested 25 Nov: fixes dt-mistakes, never rejected).
+    printf '[cleanup]\nmodel = "models/gemma-3-4b-it-Q4_K_M.gguf"\n' > config.local.toml
+  else
+    printf '[cleanup]\nenabled = false\n' > config.local.toml
+  fi
+fi
 
 # ---------------------------------------------------------------- engine
 say_step "2/7  Installing the speech engine (Homebrew)"
@@ -47,41 +68,16 @@ if ! command -v brew >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/brew ] && [ ! -
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 fi
 for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [ -x "$b" ] && eval "$("$b" shellenv)"; done
-brew install whisper-cpp llama.cpp python@3.13
+brew install whisper.cpp llama.cpp python@3.13
+brew upgrade whisper.cpp llama.cpp ggml 2>/dev/null || true   # Parakeet needs whisper.cpp 1.9.6+
 
-# ---------------------------------------------------------------- python
+# ---------------------------------------------------------------- python + models
 say_step "3/7  Setting up Python"
-PY="$(brew --prefix)/opt/python@3.13/bin/python3.13"
-[ -x .venv/bin/python ] || "$PY" -m venv .venv
-.venv/bin/pip install -q --upgrade pip
-.venv/bin/pip install -q numpy sounddevice pyobjc-framework-Quartz pyobjc-framework-Cocoa pyobjc-framework-AVFoundation
+say_step "4/7  Downloading the models (~3.5 GB, a few minutes)"
+bash deps.sh
 
-# ---------------------------------------------------------------- models
-say_step "4/7  Downloading the models (~3.4 GB, a few minutes)"
-mkdir -p models
-get() {  # name url
-  if [ ! -f "models/$1" ]; then
-    echo "   $1"
-    curl -L --fail --progress-bar -o "models/$1.part" "$2"
-    mv "models/$1.part" "models/$1"
-  fi
-}
-HF=https://huggingface.co
-get ggml-large-v3-turbo-q5_0.bin "$HF/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
-get ggml-small-q5_1.bin          "$HF/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
-get ggml-silero-v5.1.2.bin       "$HF/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"
-if [ "$mem_gb" -ge 8 ]; then
-  get gemma-3-4b-it-Q4_K_M.gguf  "$HF/ggml-org/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
-fi
-
-# First install: start in Dutch. Later runs keep whatever was picked in the menu.
-if [ ! -f .whisper-state.json ]; then
-  if [ "$mem_gb" -ge 8 ]; then
-    echo '{"language": "nl"}' > .whisper-state.json
-  else
-    echo '{"language": "nl", "cleanup": false}' > .whisper-state.json
-  fi
-fi
+# First install: Auto (English / Nederlands). Later runs keep whatever was picked in the menu.
+[ -f .whisper-state.json ] || echo '{"language": "auto"}' > .whisper-state.json
 
 # ---------------------------------------------------------------- app
 say_step "5/7  Building Whisper.app"
@@ -146,12 +142,36 @@ cat > "$PLIST" <<PLISTEOF
 </plist>
 PLISTEOF
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
+
+# Auto-update from GitHub every 6 hours (only for a git checkout).
+UPLABEL="com.whisper.update"
+UPPLIST="$HOME/Library/LaunchAgents/$UPLABEL.plist"
+launchctl bootout "gui/$(id -u)/$UPLABEL" 2>/dev/null || true
+if [ -d "$DEST/.git" ]; then
+  cat > "$UPPLIST" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>$UPLABEL</string>
+	<key>ProgramArguments</key><array><string>/bin/bash</string><string>$DEST/update.sh</string></array>
+	<key>RunAtLoad</key><true/>
+	<key>StartInterval</key><integer>21600</integer>
+	<key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+	<key>StandardOutPath</key><string>$HOME/Library/Logs/whisper-update.log</string>
+	<key>StandardErrorPath</key><string>$HOME/Library/Logs/whisper-update.log</string>
+</dict>
+</plist>
+PLISTEOF
+  launchctl bootstrap "gui/$(id -u)" "$UPPLIST"
+  echo "   Auto-update is on (checks GitHub every 6 hours)."
+fi
 for _ in $(seq 1 90); do sleep 1; tail -3 "$LOG" | grep -q "ready" && break; done
 
 if tail -5 "$LOG" | grep -q "ready"; then
   printf '\n\033[1mWhisper is ready.\033[0m\n'
   echo "   Hold the RIGHT Option key (⌥), speak, let go. The text is typed where your cursor is."
-  echo "   Menu bar 🎙: switch Nederlands / English / Auto, or turn the grammar fixer off."
+  echo "   Menu bar 🎙: Auto (English / Nederlands) by default; you can pin one language or turn the grammar fixer off."
 else
   echo "   Whisper did not report ready. Last lines of the log:"
   tail -15 "$LOG"

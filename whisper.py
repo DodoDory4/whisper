@@ -137,10 +137,13 @@ def merge(base: dict, override: dict) -> dict:
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict:
-    if not path.exists():
-        return merge(DEFAULTS, {})
-    with path.open("rb") as fh:
-        return merge(DEFAULTS, tomllib.load(fh))
+    cfg = merge(DEFAULTS, {})
+    # config.local.toml (not in git) holds this Mac's own overrides, so updates never clash with it.
+    for p in (path, path.with_name("config.local.toml")):
+        if p.exists():
+            with p.open("rb") as fh:
+                cfg = merge(cfg, tomllib.load(fh))
+    return cfg
 
 
 def play(cfg: dict, sound: str) -> None:

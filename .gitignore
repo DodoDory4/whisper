@@ -14,3 +14,4 @@ murmur.log
 *.bak-*
 *.log
 .DS_Store
+config.local.toml
