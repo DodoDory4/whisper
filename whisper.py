@@ -354,7 +354,9 @@ def text_language(text: str) -> str | None:
 
 def is_hallucination(text: str) -> bool:
     key = re.sub(r"[^a-z ]", "", text.lower()).strip()
-    if "ondertitel" in key or "amaraorg" in key.replace(" ", ""):
+    # Whisper's subtitle-credit hallucinations ("Ondertiteling door de Amara.org gemeenschap").
+    # Match only those credits: real speech like "zet de ondertiteling eronder" must pass.
+    if re.match(r"ondertitel\w* (door|ingevoegd)\b", key) or "amaraorg" in key.replace(" ", ""):
         return True
     return key in HALLUCINATIONS
 
