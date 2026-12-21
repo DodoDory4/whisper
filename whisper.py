@@ -85,6 +85,7 @@ DEFAULTS = {
         "threads": 4,
         "dictionary": [],
         "scribe_model": "scribe_v2",
+        "dutch_engine": "elevenlabs",  # redo Dutch takes on Scribe (more accurate Dutch); "" = Parakeet only
         "live_chunking": True,       # transcribe pauses in the background during long takes
         "chunk_min_seconds": 5.0,    # min buffered audio before cutting on a pause
         "chunk_pause_seconds": 0.45, # silence duration that triggers a background chunk
@@ -381,7 +382,7 @@ CLIPS_DIR = ROOT / ".clips"
 
 
 def keep_clip(sent_audio: np.ndarray | None, raw_audio: np.ndarray, mic_rate: int,
-              text: str, language: str, keep: int = 10) -> None:
+              text: str, language: str, keep: int = 30) -> None:
     try:
         CLIPS_DIR.mkdir(exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -702,8 +703,35 @@ class Engines:
         return "local"
 
     def warm_for(self, language: str | None = None) -> None:
-        if self.active_engine_name(language) == "elevenlabs" and self.scribe is not None:
+        if self.scribe is not None and (
+            self.active_engine_name(language) == "elevenlabs" or self.cfg["model"].get("dutch_engine") == "elevenlabs"
+        ):
             threading.Thread(target=self.scribe.warm, daemon=True).start()
+
+    def redo_dutch(self, samples: np.ndarray, deadline: float) -> str:
+        """Re-transcribe a Dutch take on Scribe (clearly better Dutch than Parakeet).
+        Returns "" when off, failing, or slower than the deadline, so the caller keeps Parakeet's text."""
+        if self.scribe is None or self.cfg["model"].get("dutch_engine") != "elevenlabs":
+            return ""
+        out: dict = {}
+
+        def run() -> None:
+            try:
+                out["text"] = self.scribe.transcribe_samples(samples, "nl")
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(deadline)
+        if "error" in out:
+            log(f"Scribe (Dutch) failed ({out['error']}); keeping Parakeet's text")
+        elif worker.is_alive():
+            log(f"Scribe (Dutch) slower than {deadline:.1f}s; keeping Parakeet's text")
+        text = out.get("text", "")
+        if text and text[-1].isalnum():
+            text += "."
+        return text
 
     def transcribe_samples(self, samples: np.ndarray, language: str | None = None) -> str:
         lang = language or self.language
@@ -1492,12 +1520,20 @@ class WhisperApp:
         if not text:
             text = self.engines.transcribe_samples(audio, lang)
 
-        speech_s = time.monotonic() - started
-
         if text and is_hallucination(text):
             log(f"ignored noise ({text!r})")
             text = ""
 
+        # Dutch: Parakeet is fast but mishears Dutch words; redo the take on the better Dutch engine.
+        detected = lang if lang in ("en", "nl") else text_language(text)
+        if text and detected == "nl" and self.engines.active_engine_name(lang) == "parakeet":
+            better = self.engines.redo_dutch(audio, deadline=2.5 + 0.1 * audio.size / TARGET_SAMPLE_RATE)
+            if better and not is_hallucination(better):
+                if better != text:
+                    log(f"parakeet: {text}")
+                text = better
+
+        speech_s = time.monotonic() - started
         fix_s = 0.0
         raw_heard = text
         fix_lang = text_language(text) if lang == "auto" else lang

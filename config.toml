@@ -4,6 +4,7 @@
 engine = "parakeet"                               # parakeet = local M4 GPU (~0.1s), elevenlabs = Opus cloud, local = Whisper
 parakeet_path = "models/ggml-parakeet-tdt-0.6b-v3-q8_0.bin"
 path = "models/ggml-large-v3-turbo-q5_0.bin"      # offline Whisper fallback
+dutch_engine = "elevenlabs"                       # Dutch takes are redone on ElevenLabs Scribe (needs ELEVENLABS_API_KEY); "" = Parakeet only
 keep_loaded = true
 language = "auto"                                 # auto-detects English & Dutch (override in menu bar)
 threads = 4
