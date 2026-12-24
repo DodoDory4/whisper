@@ -312,6 +312,11 @@ PAD_LADDER = ((0.0, 0.0), (0.5, 0.5), (1.0, 0.6), (0.3, 0.5))  # (before, after)
 MISS_EMPTY_S = 0.25  # no words at all is wrong when the take holds this much clear voice
 MISS_GAP_S = 0.5     # a result is incomplete when this much clear voice has no words near it
 
+# One decode of a long take loses whole sentences: clean up to 40 s, 16-25 words gone from 53 s on
+# (measured on real takes, 24 Dec 2026). So longer audio is cut at pauses and heard piece by piece.
+LONG_TAKE_S = 32.0
+PIECE_S = 25.0
+
 HALLUCINATIONS = {
     "thanks for watching", "thank you for watching", "please subscribe",
     "bedankt voor het kijken",
@@ -372,6 +377,24 @@ def pad_with_noise(audio: np.ndarray, lead_s: float, tail_s: float) -> np.ndarra
     lead = rng.normal(0.0, level, int(lead_s * TARGET_SAMPLE_RATE)).astype(np.float32)
     tail = rng.normal(0.0, level, int(tail_s * TARGET_SAMPLE_RATE)).astype(np.float32)
     return np.concatenate((lead, audio, tail))
+
+
+def split_at_pauses(audio: np.ndarray, max_s: float = PIECE_S, search_s: float = 3.0) -> list[np.ndarray]:
+    """Cut long audio into equal pieces of at most about max_s, each cut moved to the quietest
+    quarter second within search_s of where it would fall."""
+    count = int(np.ceil(audio.size / (max_s * TARGET_SAMPLE_RATE)))
+    rms = frame_rms(audio)
+    if count <= 1 or rms.size < 24:
+        return [audio]
+    quiet = np.convolve(rms, np.ones(12) / 12, mode="same")  # loudness of the 240 ms around each frame
+    reach = int(search_s / 0.02)
+    cuts = []
+    for i in range(1, count):
+        mid = audio.size * i // count // FRAME
+        low, high = max(6, mid - reach), min(rms.size - 6, mid + reach)
+        if high > low:
+            cuts.append((low + int(np.argmin(quiet[low:high]))) * FRAME + FRAME // 2)
+    return [piece for piece in np.split(audio, sorted(set(cuts))) if piece.size]
 
 
 def unheard_speech(audio: np.ndarray, spans=None, offset: float = 0.0) -> float:
@@ -863,7 +886,15 @@ class Engines:
     def listen(self, samples: np.ndarray, language: str | None = None, rescue: bool = True) -> tuple[str, bool]:
         """Speech to text. Returns (text, complete); complete is False when clear speech in the take
         ended up without words. rescue=False: don't try the slower engines when Parakeet hears
-        nothing in a take with speech (live chunks: the whole take is redone instead)."""
+        nothing in a take with speech (live chunks: the whole take is redone instead).
+        A long take is heard in pieces (see LONG_TAKE_S)."""
+        long = samples.size > LONG_TAKE_S * TARGET_SAMPLE_RATE
+        if long and self.parakeet is not None and self.active_engine_name(language or self.language) == "parakeet":
+            parts = [self._listen(normalize_audio(piece), language, rescue) for piece in split_at_pauses(samples)]
+            return " ".join(text for text, _ in parts if text), all(done for _, done in parts)
+        return self._listen(samples, language, rescue)
+
+    def _listen(self, samples: np.ndarray, language: str | None, rescue: bool) -> tuple[str, bool]:
         lang = language or self.language
         order = [self.active_engine_name(lang)]
         order += [cand for cand in ("parakeet", "elevenlabs", "local") if cand not in order]
@@ -919,7 +950,7 @@ class LiveChunker:
     """Background pause-aware chunker: transcribes completed speech segments while
     the user is still talking, so even a 72-second ramble finishes in ~0.1-0.2s after release.
     transcribe_fn(audio) returns (text, complete). A chunk that comes back incomplete is never
-    dropped quietly: the chunker gives up and the caller transcribes the whole take in one piece."""
+    dropped quietly: the chunker gives up and the caller transcribes the whole take again."""
 
     def __init__(self, transcribe_fn, in_rate: int,
                  min_s: float = 15.0, pause_s: float = 0.45, max_s: float = 30.0):
