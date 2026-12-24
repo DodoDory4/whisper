@@ -404,15 +404,18 @@ def unheard_speech(audio: np.ndarray, spans=None, offset: float = 0.0, level: fl
     """Seconds of the longest stretch of clear voice that no transcribed word accounts for.
     spans: (start, end) time of each word piece the engine produced, in audio that had `offset`
     seconds put in front. Without spans: the longest stretch of clear voice in the take.
-    level: how loud speech is in the take this audio is a piece of, so that a quiet piece (a
-    breath, a creak) is not judged by its own loudest moment."""
+    level: how loud speech is in the take this audio is a piece of, so that a piece in which
+    nothing is said (a breath, a creak) is not judged by its own loudest moment."""
     rms = frame_rms(audio)
     if rms.size == 0:
         return 0.0
     speech, floor = float(np.percentile(rms, 95)), float(np.percentile(rms, 5))
     if speech < 2.2 * floor:
         return 0.0  # one steady sound from start to end (a silent room, a hum, a fan): no voice
-    speech = max(speech, level)
+    # A piece counts as its own measure down to 30% of the take's speech level: softer speech
+    # than the rest must still be noticed (measured: with the full level as the bar, a 3 s hole
+    # in a piece at a quarter of the loudness went unseen).
+    speech = max(speech, 0.3 * level)
     # Clear voice: near the take's own speech level and well above its quietest moments. Those
     # are speech themselves when the take is speech from edge to edge, hence the cap.
     loud = rms >= max(0.2 * speech, min(2.5 * floor, 0.5 * speech), 0.002)
