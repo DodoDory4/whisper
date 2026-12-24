@@ -685,12 +685,16 @@ class Scribe:
             self.conn = None
 
     def warm(self) -> None:
-        with self.lock:
+        if not self.lock.acquire(blocking=False):
+            return  # in use, or another warm-up is still trying: don't queue up behind it
+        try:
             if self.conn is None or self.conn.sock is None or (time.monotonic() - self.last_used > 45.0):
                 try:
                     self._open_locked()
                 except OSError:
                     self._close_locked()
+        finally:
+            self.lock.release()
 
     def transcribe_samples(self, samples: np.ndarray, language: str) -> str:
         payload, filename, ctype = encode_opus(samples)
@@ -882,6 +886,8 @@ class Engines:
                 if not complete:  # rescue: bounded wait, then on to local Whisper
                     seconds = samples.size / TARGET_SAMPLE_RATE
                     text = self._ask_scribe(samples, lang, 2.5 + 0.1 * seconds, "rescue")
+                    if is_hallucination(text):
+                        text = ""
                 else:
                     try:
                         text = self.scribe.transcribe_samples(samples, lang)
@@ -896,6 +902,8 @@ class Engines:
                 except Exception as exc:  # noqa: BLE001
                     log(f"local Whisper failed ({exc})")
                     continue
+                if not complete and is_hallucination(text):
+                    text = ""  # a stock phrase from the rescue engine is not a rescue
                 if text or complete:
                     return text, True
         return "", complete
@@ -1265,8 +1273,8 @@ class WhisperApp:
         self.commands: queue.Queue[tuple[str, float]] = queue.Queue()
         self.state = IDLE
         self._starting = False
-        # ("released" | "key", when): what ended a take while its microphone was still opening
-        self._begin_stop: tuple[str, float] | None = None
+        self._release_at = 0.0  # when the trigger key was last let go
+        self._other_at = 0.0    # when another key was last pressed (Option plus a key is a shortcut)
         self.pressed_at = 0.0
         self.tap = None
         self._stopping = False
@@ -1548,8 +1556,8 @@ class WhisperApp:
                 return
             flags = Quartz.CGEventGetFlags(event)
             is_down = bool(flags & getattr(Quartz, flag_name))
-            if not is_down and self._starting:
-                self._begin_stop = ("released", now)
+            if not is_down:
+                self._release_at = now
             self.commands.put(("trigger_down" if is_down else "trigger_up", now))
             return
 
@@ -1557,10 +1565,9 @@ class WhisperApp:
             keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
             if self.trigger in KEY_TRIGGERS and keycode == KEY_TRIGGERS[self.trigger]:
                 self.commands.put(("trigger_down", now))
-            elif self.state == RECORDING or self._starting:
-                if keycode == KEY_ESC or self.trigger in MODIFIER_TRIGGERS:
-                    if self._starting:
-                        self._begin_stop = ("key", now)
+            elif keycode == KEY_ESC or self.trigger in MODIFIER_TRIGGERS:
+                self._other_at = now
+                if self.state == RECORDING or self._starting:
                     self.commands.put(("cancel", now))
             return
 
@@ -1568,8 +1575,7 @@ class WhisperApp:
             if self.trigger in KEY_TRIGGERS:
                 keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
                 if keycode == KEY_TRIGGERS[self.trigger]:
-                    if self._starting:
-                        self._begin_stop = ("released", now)
+                    self._release_at = now
                     self.commands.put(("trigger_up", now))
 
     # -- worker ------------------------------------------------------------- #
@@ -1625,18 +1631,29 @@ class WhisperApp:
             self._warn("mic", "Whisper hears no sound",
                        "Check the microphone under System Settings > Sound > Input.")
 
+    def _press_ended(self, stamp: float) -> tuple[float, str] | None:
+        """What ended the key press that began at `stamp`, if anything: (when, "released" | "key").
+        "key": another key was pressed while the trigger was down (a shortcut, not a dictation)."""
+        ends = [(at, why) for at, why in ((self._release_at, "released"), (self._other_at, "key")) if at >= stamp]
+        return min(ends) if ends else None
+
     def _begin(self, stamp: float) -> None:
         if self.state != IDLE:
+            return
+        if self._press_ended(stamp):  # over before we got to it
+            self._gave_up(stamp, None)
             return
         # The pill shows at once on key press, dimmed. It turns red, and the start sound plays, only
         # when the microphone really delivers sound (150-350 ms later, longer on Bluetooth), so the
         # first word is not spoken into a microphone that is still opening, or into a dead one.
-        self._begin_stop = None
         self._starting = True
         self._show(self.state)
         opened = None
         try:
             if not self.recorder.ready():
+                return
+            if self._press_ended(stamp):
+                self._gave_up(stamp, None)
                 return
             try:
                 self.recorder.start()
@@ -1661,24 +1678,9 @@ class WhisperApp:
                 self.recorder.on_chunk = self.chunker.feed
 
             if not self._mic_live(stamp, opened):
-                now = time.monotonic()
-                why, at = self._begin_stop or ("", now)
-                held = at - stamp
-                # Dead: the stream was open for a second or more and never delivered anything.
-                dead = not self.recorder.live.is_set() and now - opened >= 1.0
-                self._discard()
-                if dead:
-                    self.recorder.stale = True
-                if why == "key":  # Option plus another key: a shortcut, not a dictation
-                    pass
-                elif dead:
-                    log(f"the microphone sent no sound in {now - opened:.1f}s; nothing recorded")
-                    self._dead_mic(held)
-                elif held >= 0.3:  # shorter is a brush of the key: not worth a line
-                    log(f"the key was let go after {held:.2f}s, before the microphone was on; nothing recorded")
-                    if held >= 0.8:  # long enough to have been a dictation: say that nothing was typed
-                        self._missed(held, sound=True)
+                self._gave_up(stamp, opened)
                 return
+            self.pressed_at = stamp
             self.state = RECORDING
         except Exception:
             if opened is not None:  # never leave a microphone open behind an error
@@ -1687,29 +1689,28 @@ class WhisperApp:
         finally:
             self._starting = False
         self._show(RECORDING)
-        self.pressed_at = stamp
         play(self.cfg, SOUND_START)
         log(f"listening… (mic on after {time.monotonic() - stamp:.2f}s)")
 
         # Pre-warm cloud connections while the user is talking (zero post-release TLS wait).
         self.engines.warm_for(lang)
-        if self.cleaner is not None and hasattr(self.cleaner, "warm"):
+        if self.cleaner is not None and hasattr(self.cleaner, "warm") and time.monotonic() >= self._fix_off_until:
             threading.Thread(target=self.cleaner.warm, daemon=True).start()
 
     def _mic_live(self, stamp: float, opened: float) -> bool:
         """Wait, pill dimmed, until the open microphone delivers sound. False when the key was let
         go or another key was pressed before that (a brush, a shortcut), or when no sound comes."""
         up_polls = 0
-        while not self._begin_stop:
+        while not self._press_ended(stamp):
             live = self.recorder.live.wait(0.05)
-            if self._begin_stop:
+            if self._press_ended(stamp):
                 break
             # Our own typing (the take before this one) upsets the system's idea of which keys are
             # down, so while that can happen only the real key-up event counts (see _watchdog too).
             typing = self.jobs.unfinished_tasks > 0 or self.typed_at >= stamp
             up_polls = 0 if typing or self._trigger_held() else up_polls + 1
             if up_polls >= 2:  # let go, and the key-up event was missed
-                self._begin_stop = ("released", time.monotonic())
+                self._release_at = time.monotonic()
                 break
             if live and up_polls == 0:
                 return True
@@ -1718,6 +1719,28 @@ class WhisperApp:
             elif time.monotonic() - opened > MIC_LIVE_WAIT_S:
                 break
         return False
+
+    def _gave_up(self, stamp: float, opened: float | None) -> None:
+        """The key press ended, or no sound came, before the microphone was on. Nothing was
+        recorded: say so when the press was long enough to have been a dictation."""
+        now = time.monotonic()
+        at, why = self._press_ended(stamp) or (now, "")
+        held = at - stamp
+        # Dead: the stream was open for a second or more and never delivered anything.
+        dead = opened is not None and not self.recorder.live.is_set() and now - opened >= 1.0
+        if opened is not None:
+            self._discard()
+        if dead:
+            self.recorder.stale = True
+        if why == "key":  # Option plus another key: a shortcut, not a dictation
+            return
+        if dead:
+            log(f"the microphone sent no sound in {now - opened:.1f}s; nothing recorded")
+            self._dead_mic(held)
+        elif held >= 0.3:  # shorter is a brush of the key: not worth a line
+            log(f"the key was let go after {held:.2f}s, before the microphone was on; nothing recorded")
+            if held >= 0.8:  # long enough to have been a dictation
+                self._missed(held, sound=True)
 
     def _discard(self) -> None:
         """Stop recording and throw the take away."""
@@ -1805,7 +1828,7 @@ class WhisperApp:
             if better and not is_hallucination(better):
                 if better != text:
                     log(f"parakeet: {text}")
-                text = better
+                text, complete = better, True
 
         speech_s = time.monotonic() - started
         fix_s = 0.0

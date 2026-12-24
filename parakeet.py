@@ -106,7 +106,9 @@ class Parakeet:
         self._ctx = None
         self._lock = threading.Lock()
         self._noop_log = _LOG_CB(lambda level, text, ud: None)
-        self._has_times = False   # can this library tell us when each word was spoken?
+        self._can_time = False    # this library has the functions that tell when each word was spoken
+        self._has_times = False   # ... and their answers passed the check on a test phrase
+        self._timer = None
         self._warned_times = False
         self.version = ""
 
@@ -159,9 +161,9 @@ class Parakeet:
             lib.parakeet_full_n_tokens.restype = ctypes.c_int
             lib.parakeet_full_get_token_data.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
             lib.parakeet_full_get_token_data.restype = _ParakeetTokenData
-            self._has_times = True
+            self._can_time = True
         except AttributeError:
-            self._has_times = False
+            self._can_time = False
         try:
             lib.parakeet_version.argtypes = []
             lib.parakeet_version.restype = ctypes.c_char_p
@@ -188,7 +190,7 @@ class Parakeet:
             pass
         version = f" (whisper.cpp {self.version})" if self.version else ""
         self.log(f"parakeet: {self.model_path.name} loaded on GPU in {time.monotonic() - t0:.2f}s{version}")
-        if self._has_times:
+        if self._can_time:
             self._has_times = self._times_work()
         return True
 
@@ -198,9 +200,9 @@ class Parakeet:
             if self._ctx:
                 self._has_times = self._times_work(retry=False)
                 self.log(f"parakeet: word-time check, second try: {'ok' if self._has_times else 'still failing'}")
-        timer = threading.Timer(120, again)
-        timer.daemon = True
-        timer.start()
+        self._timer = threading.Timer(120, again)
+        self._timer.daemon = True
+        self._timer.start()
 
     def _times_work(self, retry: bool = True) -> bool:
         """Decode a spoken test phrase and check that the word times make sense on this Mac's
@@ -215,9 +217,11 @@ class Parakeet:
                     check=True, capture_output=True, timeout=8,
                 )
                 with wave.open(str(wav), "rb") as fh:
-                    if fh.getnchannels() != 1 or fh.getframerate() != 16000 or fh.getsampwidth() != 2:
+                    if fh.getframerate() != 16000 or fh.getsampwidth() != 2:
                         raise ValueError("unexpected test audio format")
                     speech = np.frombuffer(fh.readframes(fh.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                    if fh.getnchannels() > 1:
+                        speech = speech.reshape(-1, fh.getnchannels()).mean(axis=1)
             quiet = np.random.default_rng(0).normal(0.0, 0.0005, 8000).astype(np.float32)  # 0.5 s
             text, spans = self.transcribe_timed(np.concatenate((quiet, speech, quiet)), unchecked=True)
             end = 0.5 + speech.size / 16000.0
@@ -239,8 +243,6 @@ class Parakeet:
         """Like transcribe(), plus the (start, end) time in seconds of every token it produced.
         The times are None when this library cannot provide them (or they look wrong).
         unchecked: read the times even though they have not passed the startup check (the check itself)."""
-        if not self._ctx or self._lib is None:
-            raise RuntimeError("parakeet engine is not loaded")
         audio = np.ascontiguousarray(samples, dtype=np.float32).ravel()
         if audio.size == 0:
             return "", []
@@ -248,6 +250,8 @@ class Parakeet:
         if audio.size < 6400:
             audio = np.pad(audio, (0, 6400 - audio.size))
         with self._lock:
+            if not self._ctx or self._lib is None:  # checked under the lock: stop() frees it under the lock
+                raise RuntimeError("parakeet engine is not loaded")
             params = self._lib.parakeet_full_default_params(0)  # PARAKEET_SAMPLING_GREEDY
             params.n_threads = self.threads
             params.no_context = True
@@ -282,6 +286,8 @@ class Parakeet:
             return " ".join(parts).strip(), spans
 
     def stop(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
         with self._lock:
             if self._ctx and self._lib is not None:
                 try:

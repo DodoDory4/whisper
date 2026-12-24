@@ -243,13 +243,17 @@ class _KeepAliveClient:
             self.conn = None
 
     def warm(self) -> None:
-        with self.lock:
+        if not self.lock.acquire(blocking=False):
+            return  # in use, or another warm-up is still trying: don't queue up behind it
+        try:
             # Refresh stale idle sockets (> 45s) so the next request doesn't hit a half-closed peer.
             if self.conn is None or self.conn.sock is None or (time.monotonic() - self.last_used > 45.0):
                 try:
                     self._open()
                 except OSError:
                     self._close_locked()
+        finally:
+            self.lock.release()
 
     def post_json(self, path: str, payload: dict, headers: dict) -> tuple[int, dict]:
         body = json.dumps(payload).encode("utf-8")
