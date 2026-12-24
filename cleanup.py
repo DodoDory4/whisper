@@ -146,6 +146,7 @@ class Cleaner:
         self.proc = None
         self.port = 0
         self.timeout = 10.0  # seconds one fix may take; the app lowers it to its deadline per take
+        self.timed_out = False  # the last fix ran out of that time
 
     def start(self) -> bool:
         binary = shutil.which("llama-server")
@@ -203,11 +204,13 @@ class Cleaner:
         return _strip_wrappers(text, out)
 
     def fix(self, text: str, language: str | None = None) -> str:
+        self.timed_out = False
         if self.proc is None or self.proc.poll() is not None:
             return text
         try:
             fixed = self._ask(text, timeout=self.timeout, language=language)
         except Exception as exc:  # noqa: BLE001
+            self.timed_out = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
             self.log(f"cleanup skipped: {exc}")
             return text
         if not looks_like_light_edit(text, fixed, self.names, language):

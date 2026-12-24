@@ -75,6 +75,7 @@ MAX_BUSY_S = 60
 MIC_CLOSE_TIMEOUT_S = 1.5
 MIC_REOPEN_WAIT_S = 3.0
 MIC_LIVE_WAIT_S = 5.0   # longest the pill stays dim, waiting for a freshly opened microphone's first sound
+MIC_DEAD_S = 2.0        # open this long without any sound: dead (Bluetooth can take over a second to start)
 
 DEFAULTS = {
     "model": {
@@ -397,16 +398,19 @@ def split_at_pauses(audio: np.ndarray, max_s: float = PIECE_S, search_s: float =
     return [piece for piece in np.split(audio, sorted(set(cuts))) if piece.size]
 
 
-def unheard_speech(audio: np.ndarray, spans=None, offset: float = 0.0) -> float:
+def unheard_speech(audio: np.ndarray, spans=None, offset: float = 0.0, level: float = 0.0) -> float:
     """Seconds of the longest stretch of clear voice that no transcribed word accounts for.
     spans: (start, end) time of each word piece the engine produced, in audio that had `offset`
-    seconds put in front. Without spans: the longest stretch of clear voice in the take."""
+    seconds put in front. Without spans: the longest stretch of clear voice in the take.
+    level: how loud speech is in the take this audio is a piece of, so that a quiet piece (a
+    breath, a creak) is not judged by its own loudest moment."""
     rms = frame_rms(audio)
     if rms.size == 0:
         return 0.0
     speech, floor = float(np.percentile(rms, 95)), float(np.percentile(rms, 5))
     if speech < 2.2 * floor:
         return 0.0  # one steady sound from start to end (a silent room, a hum, a fan): no voice
+    speech = max(speech, level)
     # Clear voice: near the take's own speech level and well above its quietest moments. Those
     # are speech themselves when the take is speech from edge to edge, hence the cap.
     loud = rms >= max(0.2 * speech, min(2.5 * floor, 0.5 * speech), 0.002)
@@ -861,7 +865,7 @@ class Engines:
             text += "."
         return text
 
-    def _parakeet_text(self, audio: np.ndarray) -> tuple[str, float]:
+    def _parakeet_text(self, audio: np.ndarray, level: float = 0.0) -> tuple[str, float]:
         """Parakeet on the take as it is, checked against the audio, and decoded again with noise
         around it when speech got no words. Returns (text, seconds of clear speech still without
         words): the most complete attempt."""
@@ -872,7 +876,7 @@ class Engines:
             text = clean_transcript(raw)
             if text and spans is None:
                 return text, 0.0  # this library gives no word times, so there is nothing to check
-            missed = unheard_speech(audio, spans if text else None, offset=lead_s)
+            missed = unheard_speech(audio, spans if text else None, offset=lead_s, level=level)
             tries.append((round(missed, 1) if text else 1e9, -len(text.split()), len(tries), text, missed))
             if text and missed < MISS_GAP_S:
                 break  # no words at all: always try the other paddings too, they cost next to nothing
@@ -890,11 +894,12 @@ class Engines:
         A long take is heard in pieces (see LONG_TAKE_S)."""
         long = samples.size > LONG_TAKE_S * TARGET_SAMPLE_RATE
         if long and self.parakeet is not None and self.active_engine_name(language or self.language) == "parakeet":
-            parts = [self._listen(normalize_audio(piece), language, rescue) for piece in split_at_pauses(samples)]
+            level = float(np.percentile(frame_rms(samples), 95))  # how loud speech is in this take
+            parts = [self._listen(piece, language, rescue, level) for piece in split_at_pauses(samples)]
             return " ".join(text for text, _ in parts if text), all(done for _, done in parts)
         return self._listen(samples, language, rescue)
 
-    def _listen(self, samples: np.ndarray, language: str | None, rescue: bool) -> tuple[str, bool]:
+    def _listen(self, samples: np.ndarray, language: str | None, rescue: bool, level: float = 0.0) -> tuple[str, bool]:
         lang = language or self.language
         order = [self.active_engine_name(lang)]
         order += [cand for cand in ("parakeet", "elevenlabs", "local") if cand not in order]
@@ -903,7 +908,7 @@ class Engines:
             text = ""
             if name == "parakeet" and self.parakeet is not None:
                 try:
-                    text, missed = self._parakeet_text(samples)
+                    text, missed = self._parakeet_text(samples, level)
                 except Exception as exc:  # noqa: BLE001
                     log(f"parakeet failed ({exc}); falling back")
                     continue
@@ -1508,7 +1513,10 @@ class WhisperApp:
                 if self.state != RECORDING:
                     up_polls, asked_end_at = 0, None
                 elif asked_end_at is None:
-                    typed_during_take = self.typed_at >= self.pressed_at
+                    # Our own typing upsets the key state the system reports, so while the take
+                    # before this one is still worked on or typed, or was typed since the key went
+                    # down, an "up" reading means nothing.
+                    typed_during_take = self.jobs.unfinished_tasks > 0 or self.typed_at >= self.pressed_at
                     up_polls = 0 if typed_during_take or self._trigger_held() else up_polls + 1
                     if up_polls >= 2:
                         log("watchdog: key is up but still listening; finishing the take")
@@ -1600,7 +1608,9 @@ class WhisperApp:
         if event_type == Quartz.kCGEventKeyDown:
             keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
             if self.trigger in KEY_TRIGGERS and keycode == KEY_TRIGGERS[self.trigger]:
-                self.commands.put(("trigger_down", now))
+                # A key that is held down repeats itself; only the first one is a press.
+                if not Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat):
+                    self.commands.put(("trigger_down", now))
             elif keycode == KEY_ESC or self.trigger in MODIFIER_TRIGGERS:
                 self._other_at = now
                 if self.state == RECORDING or self._starting:
@@ -1762,8 +1772,7 @@ class WhisperApp:
         now = time.monotonic()
         at, why = self._press_ended(stamp) or (now, "")
         held = at - stamp
-        # Dead: the stream was open for a second or more and never delivered anything.
-        dead = opened is not None and not self.recorder.live.is_set() and now - opened >= 1.0
+        dead = opened is not None and not self.recorder.live.is_set() and now - opened >= MIC_DEAD_S
         if opened is not None:
             self._discard()
         if dead:
@@ -1936,10 +1945,9 @@ class WhisperApp:
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
         worker.join(budget + (0.5 if local else 0.0))
-        took = time.monotonic() - now
         if "text" in out:
             self._fix_misses = 0
-            if local and took >= budget and out["text"] == text:
+            if local and getattr(self.cleaner, "timed_out", False):
                 if self._fix_slow:
                     self._fix_too_long = (max(words, self._fix_slow), time.monotonic())
                 self._fix_slow = words

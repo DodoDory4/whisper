@@ -189,11 +189,11 @@ class Hud:
         self._panel_at = 0.0
 
     def set(self, mode: str | None) -> None:
+        if mode is not None:
+            self.flash_until = 0.0  # something new is going on: a flash still pending is dropped
         if mode == self.want:
             return
         self.want = mode
-        if mode is not None:
-            self.flash_until = 0.0  # a new take replaces a flash that was still showing
         self._wake()
 
     def flash(self, mode: str, seconds: float) -> None:

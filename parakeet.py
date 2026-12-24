@@ -209,33 +209,50 @@ class Parakeet:
         library. It runs before Whisper says it is ready, so if a wrong library version crashes
         here, the updater sees a failed start and goes back to the previous version. Whatever
         cannot be checked stays off."""
+        problem = "say could not make the test phrase"
         try:
-            with tempfile.TemporaryDirectory(prefix="whisper-") as tmp:
-                wav = Path(tmp) / "check.wav"
-                subprocess.run(
-                    ["say", "-o", str(wav), "--file-format=WAVE", "--data-format=LEI16@16000", "one two three four five"],
-                    check=True, capture_output=True, timeout=8,
-                )
-                with wave.open(str(wav), "rb") as fh:
-                    if fh.getframerate() != 16000 or fh.getsampwidth() != 2:
-                        raise ValueError("unexpected test audio format")
-                    speech = np.frombuffer(fh.readframes(fh.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-                    if fh.getnchannels() > 1:
-                        speech = speech.reshape(-1, fh.getnchannels()).mean(axis=1)
-            quiet = np.random.default_rng(0).normal(0.0, 0.0005, 8000).astype(np.float32)  # 0.5 s
-            text, spans = self.transcribe_timed(np.concatenate((quiet, speech, quiet)), unchecked=True)
-            end = 0.5 + speech.size / 16000.0
-            # Right units: the words lie inside the audio and reach to where the speech ends. (The
-            # first one may come out a few tenths early: this model does not align more exactly.)
-            if spans and spans[0][0] <= 1.2 and 0.5 * end <= spans[-1][1] <= end + 0.5:
-                return True
-            problem = f"got {spans[:1]}..{spans[-1:]} in {end:.1f}s of test speech" if spans else f"no word times (heard {text!r})"
+            made = False
+            for voice in ([], ["-v", "Samantha"], ["-v", "Daniel"]):  # the Mac's own voice first
+                speech = self._test_phrase(voice)
+                if speech is None:
+                    continue
+                made = True
+                quiet = np.random.default_rng(0).normal(0.0, 0.0005, 8000).astype(np.float32)  # 0.5 s
+                text, spans = self.transcribe_timed(np.concatenate((quiet, speech, quiet)), unchecked=True)
+                end = 0.5 + speech.size / 16000.0
+                # Right units: the words lie inside the audio and reach to where the speech ends. (The
+                # first one may come out a few tenths early: this model does not align more exactly.)
+                if spans and spans[0][0] <= 1.2 and 0.5 * end <= spans[-1][1] <= end + 0.5:
+                    return True
+                problem = f"got {spans[:1]}..{spans[-1:]} in {end:.1f}s of test speech" if spans else f"no word times (heard {text!r})"
+            if not made:
+                raise RuntimeError(problem)
         except Exception as exc:  # noqa: BLE001
             problem = str(exc)
             if retry:
                 self._check_times_later()
         self.log(f"parakeet: word-time check failed ({problem}); the skipped-speech check is off")
         return False
+
+    @staticmethod
+    def _test_phrase(voice: list[str]) -> np.ndarray | None:
+        """A short spoken phrase from the Mac's own speech voice, as 16 kHz samples. None when
+        this voice cannot make it."""
+        with tempfile.TemporaryDirectory(prefix="whisper-") as tmp:
+            wav = Path(tmp) / "check.wav"
+            done = subprocess.run(
+                ["say", *voice, "-o", str(wav), "--file-format=WAVE", "--data-format=LEI16@16000",
+                 "one two three four five"], capture_output=True, timeout=8,
+            )
+            if done.returncode != 0 or not wav.exists():
+                return None
+            with wave.open(str(wav), "rb") as fh:
+                if fh.getframerate() != 16000 or fh.getsampwidth() != 2:
+                    return None
+                speech = np.frombuffer(fh.readframes(fh.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                if fh.getnchannels() > 1:
+                    speech = speech.reshape(-1, fh.getnchannels()).mean(axis=1)
+        return speech if speech.size >= 8000 else None  # half a second or more: a real phrase
 
     def transcribe(self, samples: np.ndarray) -> str:
         """Transcribe 16 kHz mono float32 audio directly from memory."""
