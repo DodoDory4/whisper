@@ -298,6 +298,7 @@ def clean_transcript(text: str) -> str:
     return text
 
 
+TRIM_START_S = 0.04
 TRIM_END_S = 0.05  # the click of letting go of the key
 FRAME = TARGET_SAMPLE_RATE // 50  # 20 ms
 MIN_PEAK = 0.004
@@ -305,9 +306,9 @@ MIN_RMS = 0.001
 DEAD_MIC_PEAK = 0.001  # below this the microphone is muted, at volume zero or the wrong one
 
 # Parakeet skips words, sometimes the whole take, when speech starts or stops right at the edge of
-# the audio. So every take is decoded with soft noise before and after it, the result is checked
-# against the audio, and skipped speech is decoded again with a different amount of noise.
-PAD_LADDER = ((0.5, 0.5), (1.0, 0.6), (0.3, 0.5))  # (before, after) seconds of noise per attempt
+# the audio. So every result is checked against the audio. A take that got no words, or whose
+# speech was partly skipped, is decoded again with soft noise before and after it.
+PAD_LADDER = ((0.0, 0.0), (0.5, 0.5), (1.0, 0.6), (0.3, 0.5))  # (before, after) seconds of noise per attempt
 MISS_EMPTY_S = 0.25  # no words at all is wrong when the take holds this much clear voice
 MISS_GAP_S = 0.5     # a result is incomplete when this much clear voice has no words near it
 
@@ -334,10 +335,11 @@ def normalize_audio(audio: np.ndarray) -> np.ndarray:
 
 
 def prepare_audio(audio: np.ndarray) -> np.ndarray | None:
+    start = int(TRIM_START_S * TARGET_SAMPLE_RATE)
     end = audio.size - int(TRIM_END_S * TARGET_SAMPLE_RATE)
-    if end < FRAME * 10:
+    if end - start < FRAME * 10:
         return None
-    audio = audio[:end]
+    audio = audio[start:end]
     if not has_audio(audio):
         return None
     return normalize_audio(audio)
@@ -837,12 +839,13 @@ class Engines:
         return text
 
     def _parakeet_text(self, audio: np.ndarray) -> tuple[str, float]:
-        """Parakeet on the take with noise around it, checked against the audio and decoded again
-        with other padding when speech got no words. Returns (text, seconds of clear speech still
-        without words): the most complete attempt."""
+        """Parakeet on the take as it is, checked against the audio, and decoded again with noise
+        around it when speech got no words. Returns (text, seconds of clear speech still without
+        words): the most complete attempt."""
         tries = []
         for lead_s, tail_s in PAD_LADDER:
-            raw, spans = self.parakeet.transcribe_timed(pad_with_noise(audio, lead_s, tail_s))
+            padded = pad_with_noise(audio, lead_s, tail_s) if lead_s or tail_s else audio
+            raw, spans = self.parakeet.transcribe_timed(padded)
             text = clean_transcript(raw)
             if text and spans is None:
                 return text, 0.0  # this library gives no word times, so there is nothing to check
@@ -1013,6 +1016,8 @@ class LiveChunker:
         split = max(FRAME * 10, buf.size - cut_from_end)
         seg = buf[:split]
         rest = buf[split:]
+        if self._flushed == 0 and seg.size > int(TRIM_START_S * TARGET_SAMPLE_RATE):
+            seg = seg[int(TRIM_START_S * TARGET_SAMPLE_RATE):]
         self._flushed += 1
         self._queue.put(seg)
         self._pending = [rest] if rest.size else []

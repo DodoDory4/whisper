@@ -225,7 +225,9 @@ class Parakeet:
             quiet = np.random.default_rng(0).normal(0.0, 0.0005, 8000).astype(np.float32)  # 0.5 s
             text, spans = self.transcribe_timed(np.concatenate((quiet, speech, quiet)), unchecked=True)
             end = 0.5 + speech.size / 16000.0
-            if spans and spans[0][0] >= 0.3 and 0.5 * end <= spans[-1][1] <= end + 0.5:
+            # Right units: the words lie inside the audio and reach to where the speech ends. (The
+            # first one may come out a few tenths early: this model does not align more exactly.)
+            if spans and spans[0][0] <= 1.2 and 0.5 * end <= spans[-1][1] <= end + 0.5:
                 return True
             problem = f"got {spans[:1]}..{spans[-1:]} in {end:.1f}s of test speech" if spans else f"no word times (heard {text!r})"
         except Exception as exc:  # noqa: BLE001
