@@ -310,6 +310,8 @@ DEAD_MIC_PEAK = 0.001  # below this the microphone is muted, at volume zero or t
 # the audio. So every result is checked against the audio. A take that got no words, or whose
 # speech was partly skipped, is decoded again with soft noise before and after it.
 PAD_LADDER = ((0.0, 0.0), (0.5, 0.5), (1.0, 0.6), (0.3, 0.5))  # (before, after) seconds of noise per attempt
+MISS_RETRY_S = 0.09  # no words at all: worth another try when the take holds this much clear voice (5 frames);
+                     # with less, nothing was said, and trying again only makes it hear words in the start sound
 MISS_EMPTY_S = 0.25  # no words at all is wrong when the take holds this much clear voice
 MISS_GAP_S = 0.5     # a result is incomplete when this much clear voice has no words near it
 
@@ -878,8 +880,8 @@ class Engines:
                 return text, 0.0  # this library gives no word times, so there is nothing to check
             missed = unheard_speech(audio, spans if text else None, offset=lead_s, level=level)
             tries.append((round(missed, 1) if text else 1e9, -len(text.split()), len(tries), text, missed))
-            if text and missed < MISS_GAP_S:
-                break  # no words at all: always try the other paddings too, they cost next to nothing
+            if (text and missed < MISS_GAP_S) or (not text and missed < MISS_RETRY_S):
+                break
         _, _, used, text, missed = min(tries)
         if len(tries) > 1 and text:
             first = "heard nothing" if not tries[0][3] else f"skipped {tries[0][4]:.1f}s of speech"
