@@ -237,21 +237,24 @@ class Parakeet:
     @staticmethod
     def _test_phrase(voice: list[str]) -> np.ndarray | None:
         """A short spoken phrase from the Mac's own speech voice, as 16 kHz samples. None when
-        this voice cannot make it."""
-        with tempfile.TemporaryDirectory(prefix="whisper-") as tmp:
-            wav = Path(tmp) / "check.wav"
-            done = subprocess.run(
-                ["say", *voice, "-o", str(wav), "--file-format=WAVE", "--data-format=LEI16@16000",
-                 "one two three four five"], capture_output=True, timeout=8,
-            )
-            if done.returncode != 0 or not wav.exists():
-                return None
-            with wave.open(str(wav), "rb") as fh:
-                if fh.getframerate() != 16000 or fh.getsampwidth() != 2:
+        this voice cannot make it (it hangs, fails, or writes something unreadable)."""
+        try:
+            with tempfile.TemporaryDirectory(prefix="whisper-") as tmp:
+                wav = Path(tmp) / "check.wav"
+                done = subprocess.run(
+                    ["say", *voice, "-o", str(wav), "--file-format=WAVE", "--data-format=LEI16@16000",
+                     "one two three four five"], capture_output=True, timeout=4,
+                )
+                if done.returncode != 0 or not wav.exists():
                     return None
-                speech = np.frombuffer(fh.readframes(fh.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-                if fh.getnchannels() > 1:
-                    speech = speech.reshape(-1, fh.getnchannels()).mean(axis=1)
+                with wave.open(str(wav), "rb") as fh:
+                    if fh.getframerate() != 16000 or fh.getsampwidth() != 2:
+                        return None
+                    speech = np.frombuffer(fh.readframes(fh.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                    if fh.getnchannels() > 1:
+                        speech = speech.reshape(-1, fh.getnchannels()).mean(axis=1)
+        except (subprocess.SubprocessError, wave.Error, EOFError, OSError, ValueError):
+            return None
         return speech if speech.size >= 8000 else None  # half a second or more: a real phrase
 
     def transcribe(self, samples: np.ndarray) -> str:

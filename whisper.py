@@ -876,6 +876,8 @@ class Engines:
             padded = pad_with_noise(audio, lead_s, tail_s) if lead_s or tail_s else audio
             raw, spans = self.parakeet.transcribe_timed(padded)
             text = clean_transcript(raw)
+            if text and is_hallucination(text):
+                text = ""  # a stock phrase is not what was said
             if text and spans is None:
                 return text, 0.0  # this library gives no word times, so there is nothing to check
             missed = unheard_speech(audio, spans if text else None, offset=lead_s, level=level)

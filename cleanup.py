@@ -210,7 +210,8 @@ class Cleaner:
         try:
             fixed = self._ask(text, timeout=self.timeout, language=language)
         except Exception as exc:  # noqa: BLE001
-            self.timed_out = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+            self.timed_out = (isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+                              or "timed out" in str(exc).lower())
             self.log(f"cleanup skipped: {exc}")
             return text
         if not looks_like_light_edit(text, fixed, self.names, language):
