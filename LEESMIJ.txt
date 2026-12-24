@@ -11,7 +11,8 @@ Had je de oude "Murmur"? Die wordt vanzelf vervangen.
 
 GEBRUIKEN
 1. Klik waar je wilt typen (WhatsApp, mail, notities...).
-2. Houd de RECHTER Option-toets (⌥) ingedrukt en praat (Nederlands of Engels).
+2. Houd de RECHTER Option-toets (⌥) ingedrukt. Praat zodra het bolletje rood is (of je het geluidje hoort).
 3. Laat los. De tekst staat er meteen.
+Zie je kort een grijs balkje en hoor je een laag geluidje? Dan is er niets getypt: zeg het nog een keer.
 
 Whisper start vanzelf als je Mac opstart en werkt zichzelf vanzelf bij.

@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import ctypes
 import shutil
+import subprocess
+import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +42,23 @@ class _ParakeetFullParams(ctypes.Structure):
         ("encoder_begin_callback_user_data", ctypes.c_void_p),
         ("abort_callback", ctypes.c_void_p),
         ("abort_callback_user_data", ctypes.c_void_p),
+    ]
+
+
+class _ParakeetTokenData(ctypes.Structure):
+    """parakeet_token_data (whisper.cpp 1.9.6). Returned by value, so it ends in spare room: a newer
+    library that appends fields then writes into the spare room instead of past our buffer."""
+    _fields_ = [
+        ("id", ctypes.c_int32),
+        ("duration_idx", ctypes.c_int),
+        ("duration_value", ctypes.c_int),
+        ("frame_index", ctypes.c_int),
+        ("p", ctypes.c_float),
+        ("plog", ctypes.c_float),
+        ("t0", ctypes.c_int64),   # token start, in 10 ms units
+        ("t1", ctypes.c_int64),   # token end, in 10 ms units
+        ("is_word_start", ctypes.c_bool),
+        ("_spare", ctypes.c_byte * 64),
     ]
 
 
@@ -86,6 +106,9 @@ class Parakeet:
         self._ctx = None
         self._lock = threading.Lock()
         self._noop_log = _LOG_CB(lambda level, text, ud: None)
+        self._has_times = False   # can this library tell us when each word was spoken?
+        self._warned_times = False
+        self.version = ""
 
     def start(self) -> bool:
         lib_path = find_libparakeet()
@@ -130,6 +153,22 @@ class Parakeet:
         lib.parakeet_free.argtypes = [ctypes.c_void_p]
         lib.parakeet_free.restype = None
 
+        # Optional: per-token times, used to notice speech the decoder skipped.
+        try:
+            lib.parakeet_full_n_tokens.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.parakeet_full_n_tokens.restype = ctypes.c_int
+            lib.parakeet_full_get_token_data.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib.parakeet_full_get_token_data.restype = _ParakeetTokenData
+            self._has_times = True
+        except AttributeError:
+            self._has_times = False
+        try:
+            lib.parakeet_version.argtypes = []
+            lib.parakeet_version.restype = ctypes.c_char_p
+            self.version = (lib.parakeet_version() or b"").decode("utf-8", "replace")
+        except AttributeError:
+            self.version = ""
+
         cparams = lib.parakeet_context_default_params()
         cparams.use_gpu = self.use_gpu
         cparams.gpu_device = 0
@@ -147,16 +186,51 @@ class Parakeet:
             self.transcribe(np.zeros(8000, dtype=np.float32))
         except Exception:  # noqa: BLE001
             pass
-        self.log(f"parakeet: {self.model_path.name} loaded on GPU in {time.monotonic() - t0:.2f}s")
+        version = f" (whisper.cpp {self.version})" if self.version else ""
+        self.log(f"parakeet: {self.model_path.name} loaded on GPU in {time.monotonic() - t0:.2f}s{version}")
+        if self._has_times:
+            self._has_times = self._times_work()
         return True
+
+    def _times_work(self) -> bool:
+        """Decode a spoken test phrase and check that the word times make sense on this Mac's
+        library. It runs before Whisper says it is ready, so if a wrong library version crashes
+        here, the updater sees a failed start and goes back to the previous version. Whatever
+        cannot be checked stays off."""
+        try:
+            with tempfile.TemporaryDirectory(prefix="whisper-") as tmp:
+                wav = Path(tmp) / "check.wav"
+                subprocess.run(
+                    ["say", "-o", str(wav), "--file-format=WAVE", "--data-format=LEI16@16000", "one two three four five"],
+                    check=True, capture_output=True, timeout=20,
+                )
+                with wave.open(str(wav), "rb") as fh:
+                    if fh.getnchannels() != 1 or fh.getframerate() != 16000 or fh.getsampwidth() != 2:
+                        raise ValueError("unexpected test audio format")
+                    speech = np.frombuffer(fh.readframes(fh.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+            quiet = np.random.default_rng(0).normal(0.0, 0.0005, 8000).astype(np.float32)  # 0.5 s
+            text, spans = self.transcribe_timed(np.concatenate((quiet, speech, quiet)))
+            end = 0.5 + speech.size / 16000.0
+            if spans and spans[0][0] >= 0.3 and 0.5 * end <= spans[-1][1] <= end + 0.5:
+                return True
+            problem = f"got {spans[:1]}..{spans[-1:]} in {end:.1f}s of test speech" if spans else f"no word times (heard {text!r})"
+        except Exception as exc:  # noqa: BLE001
+            problem = str(exc)
+        self.log(f"parakeet: word-time check failed ({problem}); the skipped-speech check is off")
+        return False
 
     def transcribe(self, samples: np.ndarray) -> str:
         """Transcribe 16 kHz mono float32 audio directly from memory."""
+        return self.transcribe_timed(samples)[0]
+
+    def transcribe_timed(self, samples: np.ndarray) -> tuple[str, list[tuple[float, float]] | None]:
+        """Like transcribe(), plus the (start, end) time in seconds of every token it produced.
+        The times are None when this library cannot provide them (or they look wrong)."""
         if not self._ctx or self._lib is None:
             raise RuntimeError("parakeet engine is not loaded")
         audio = np.ascontiguousarray(samples, dtype=np.float32).ravel()
         if audio.size == 0:
-            return ""
+            return "", []
         # Pad tiny clips to >= 0.4 s with silence so mel spectrogram never underflows.
         if audio.size < 6400:
             audio = np.pad(audio, (0, 6400 - audio.size))
@@ -170,13 +244,29 @@ class Parakeet:
                 raise RuntimeError(f"parakeet_full returned {rc}")
             n = self._lib.parakeet_full_n_segments(self._ctx)
             parts = []
+            spans: list[tuple[float, float]] | None = [] if self._has_times else None
             for i in range(n):
                 raw = self._lib.parakeet_full_get_segment_text(self._ctx, i)
                 if raw:
                     part = raw.decode("utf-8", "replace").strip()
                     if part:
                         parts.append(part)
-            return " ".join(parts).strip()
+                if spans is not None:
+                    for j in range(self._lib.parakeet_full_n_tokens(self._ctx, i)):
+                        data = self._lib.parakeet_full_get_token_data(self._ctx, i, j)
+                        spans.append((data.t0 / 100.0, data.t1 / 100.0))
+            if spans is not None:
+                # Times must lie inside the audio and never run backwards; otherwise don't trust them.
+                limit = audio.size / 16000.0 + 2.0
+                sane = all(0.0 <= a <= b <= limit for a, b in spans) and all(
+                    x[0] <= y[0] for x, y in zip(spans, spans[1:])
+                )
+                if not sane:
+                    if not self._warned_times:
+                        self._warned_times = True
+                        self.log("parakeet: word times out of range; ignoring them")
+                    spans = None
+            return " ".join(parts).strip(), spans
 
     def stop(self) -> None:
         with self._lock:

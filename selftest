@@ -41,7 +41,7 @@ def last_dictations(count: int = 8) -> list[str]:
     if not log.exists():
         return []
     takes = [l.rstrip() for l in log.read_text(errors="replace").splitlines()
-             if re.match(r"\[whisper\] \d+\.\d+s ", l)]
+             if re.search(r"\[whisper\] \d+\.\d+s ", l)]
     return takes[-count:]
 
 

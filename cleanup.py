@@ -145,6 +145,7 @@ class Cleaner:
         self.log = log
         self.proc = None
         self.port = 0
+        self.timeout = 10.0  # seconds one fix may take; the app lowers it to its deadline per take
 
     def start(self) -> bool:
         binary = shutil.which("llama-server")
@@ -205,7 +206,7 @@ class Cleaner:
         if self.proc is None or self.proc.poll() is not None:
             return text
         try:
-            fixed = self._ask(text, language=language)
+            fixed = self._ask(text, timeout=self.timeout, language=language)
         except Exception as exc:  # noqa: BLE001
             self.log(f"cleanup skipped: {exc}")
             return text
@@ -334,6 +335,7 @@ class GroqCleaner:
         self.log = log
         self.names = list(names or [])
         self.http = _KeepAliveClient("api.groq.com", timeout=timeout)
+        self.down_until = 0.0  # Groq just failed: go straight to the fallback until then
 
     def warm(self) -> None:
         self.http.warm()
@@ -364,9 +366,12 @@ class GroqCleaner:
         return self.fallback.fix(text, language=language) if self.fallback is not None else text
 
     def fix(self, text: str, language: str | None = None) -> str:
+        if time.monotonic() < self.down_until:
+            return self.fallback.fix(text, language=language) if self.fallback is not None else text
         try:
             fixed = self._ask(text, language=language)
         except Exception as exc:  # noqa: BLE001
+            self.down_until = time.monotonic() + 60
             return self._elsewhere(text, f"failed ({exc})", language=language)
         if not fixed:
             return self._elsewhere(text, "returned nothing", language=language)

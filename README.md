@@ -6,6 +6,14 @@ Hold **Right Option (⌥)**, talk, let go: your words are typed wherever the cur
 - **Grammar fixer:** Groq or Claude if `GROQ_API_KEY` / `ANTHROPIC_API_KEY` are in `.env`; otherwise a local model (Gemma 3 4B).
 - Needs an Apple Silicon Mac (M1 or newer) and ~4 GB free disk.
 
+## The pill
+
+- Dim: the key was seen, the microphone is still opening. Talk when the dot turns red (or at the sound).
+- Red with bars: listening. Amber: working.
+- Short grey flash with a low sound: nothing was typed for that take. Say it again.
+
+Every take is checked against the audio. Speech that got no words is transcribed again; if that still gives nothing, the offline Whisper model has a go. A slow grammar fixer never holds the text back: after a few seconds it is typed as heard.
+
 ## Install on a new Mac
 
 Open Terminal and paste:
@@ -24,7 +32,7 @@ Installs made this way update themselves: every 6 hours `update.sh` pulls the ne
 
 - Menu bar 🎙: Auto (English / Nederlands), or pin one language.
 - `config.toml`: shared defaults (hotkey, dictionary of names, pill on/off). Put this Mac's own changes in `config.local.toml` instead; it is not in git, so updates never overwrite it.
-- Logs: `~/Library/Logs/whisper.log`.
+- Logs: `~/Library/Logs/whisper.log` (every take with its time; says why when nothing was typed).
 
 ## Files
 

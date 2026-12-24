@@ -2,7 +2,8 @@
 """
 Whisper — instant hold-to-talk dictation for macOS.
 
-    STT     : Local Parakeet TDT 0.6B v3 (Metal GPU, ~0.1s) or Opus-compressed ElevenLabs Scribe
+    STT     : Local Parakeet TDT 0.6B v3 (Metal GPU, ~0.1s) or Opus-compressed ElevenLabs Scribe.
+              Every result is checked against the audio; skipped speech is redone (see Engines.listen)
     Chunker : Transcribes completed pauses in the background during long takes (no length limit)
     Cleanup : Groq qwen/qwen3.8-27b (~0.25s, reasoning off), Claude Haiku fallback
     Output  : Direct HID typing (never touches clipboard)
@@ -55,6 +56,7 @@ TARGET_SAMPLE_RATE = 16000
 SOUND_START = "/System/Library/Sounds/Tink.aiff"
 SOUND_STOP = "/System/Library/Sounds/Pop.aiff"
 SOUND_ERROR = "/System/Library/Sounds/Basso.aiff"
+SOUND_MISSED = "/System/Library/Sounds/Funk.aiff"  # a take ended with nothing typed
 
 KEY_ESC = 53
 MODIFIER_TRIGGERS = {
@@ -72,6 +74,7 @@ OWN_EVENT = 0x4D524D52
 MAX_BUSY_S = 60
 MIC_CLOSE_TIMEOUT_S = 1.5
 MIC_REOPEN_WAIT_S = 3.0
+MIC_LIVE_WAIT_S = 5.0   # longest the pill stays dim, waiting for a freshly opened microphone's first sound
 
 DEFAULTS = {
     "model": {
@@ -87,9 +90,10 @@ DEFAULTS = {
         "scribe_model": "scribe_v2",
         "dutch_engine": "elevenlabs",  # redo Dutch takes on Scribe (more accurate Dutch); "" = Parakeet only
         "live_chunking": True,       # transcribe pauses in the background during long takes
-        "chunk_min_seconds": 5.0,    # min buffered audio before cutting on a pause
+        "chunk_min_seconds": 15.0,   # min buffered audio before cutting on a pause (shorter takes
+                                     # go through in one piece: fast enough, and nothing gets cut)
         "chunk_pause_seconds": 0.45, # silence duration that triggers a background chunk
-        "chunk_max_seconds": 20.0,   # hard max segment length (cut at quietest dip)
+        "chunk_max_seconds": 30.0,   # hard max segment length (cut at quietest dip)
     },
     "cleanup": {
         "enabled": True,
@@ -124,7 +128,7 @@ DEFAULTS = {
 # --------------------------------------------------------------------------- #
 
 def log(msg: str) -> None:
-    print(f"[whisper] {msg}", flush=True)
+    print(f"{time.strftime('%m-%d %H:%M:%S')} [whisper] {msg}", flush=True)
 
 
 def merge(base: dict, override: dict) -> dict:
@@ -294,11 +298,18 @@ def clean_transcript(text: str) -> str:
     return text
 
 
-TRIM_START_S = 0.04
-TRIM_END_S = 0.05
+TRIM_END_S = 0.05  # the click of letting go of the key
 FRAME = TARGET_SAMPLE_RATE // 50  # 20 ms
 MIN_PEAK = 0.004
 MIN_RMS = 0.001
+DEAD_MIC_PEAK = 0.001  # below this the microphone is muted, at volume zero or the wrong one
+
+# Parakeet skips words, sometimes the whole take, when speech starts or stops right at the edge of
+# the audio. So every take is decoded with soft noise before and after it, the result is checked
+# against the audio, and skipped speech is decoded again with a different amount of noise.
+PAD_LADDER = ((0.5, 0.5), (1.0, 0.6), (0.3, 0.5))  # (before, after) seconds of noise per attempt
+MISS_EMPTY_S = 0.25  # no words at all is wrong when the take holds this much clear voice
+MISS_GAP_S = 0.5     # a result is incomplete when this much clear voice has no words near it
 
 HALLUCINATIONS = {
     "thanks for watching", "thank you for watching", "please subscribe",
@@ -323,14 +334,93 @@ def normalize_audio(audio: np.ndarray) -> np.ndarray:
 
 
 def prepare_audio(audio: np.ndarray) -> np.ndarray | None:
-    start = int(TRIM_START_S * TARGET_SAMPLE_RATE)
     end = audio.size - int(TRIM_END_S * TARGET_SAMPLE_RATE)
-    if end - start < FRAME * 10:
+    if end < FRAME * 10:
         return None
-    audio = audio[start:end]
+    audio = audio[:end]
     if not has_audio(audio):
         return None
     return normalize_audio(audio)
+
+
+def frame_rms(audio: np.ndarray) -> np.ndarray:
+    """Loudness of every 20 ms of the audio."""
+    n = audio.size // FRAME
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    return np.sqrt(np.mean(np.square(audio[: n * FRAME].reshape(n, FRAME)), axis=1))
+
+
+def pad_with_noise(audio: np.ndarray, lead_s: float, tail_s: float) -> np.ndarray:
+    """Fade the edges and put soft noise, as loud as the take's own background, before and after.
+    Noise works far better than pure silence here (tested on real takes, 24 Dec 2026)."""
+    rms = frame_rms(audio)
+    level = 0.0005
+    if rms.size:
+        # The quietest moments of the take, but never louder than 3% of its speech: in a take that
+        # is speech from edge to edge, "the quietest moments" are speech too.
+        level = max(0.0003, min(float(np.percentile(rms, 5)), 0.03 * float(np.percentile(rms, 95))))
+    audio = audio.astype(np.float32, copy=True)
+    ramp_n = min(FRAME, audio.size // 4)
+    if ramp_n > 0:
+        ramp = np.linspace(0.0, 1.0, ramp_n, dtype=np.float32)
+        audio[:ramp_n] *= ramp
+        audio[-ramp_n:] *= ramp[::-1]
+    rng = np.random.default_rng(int(lead_s * 1000))  # same noise every time: same take, same text
+    lead = rng.normal(0.0, level, int(lead_s * TARGET_SAMPLE_RATE)).astype(np.float32)
+    tail = rng.normal(0.0, level, int(tail_s * TARGET_SAMPLE_RATE)).astype(np.float32)
+    return np.concatenate((lead, audio, tail))
+
+
+def unheard_speech(audio: np.ndarray, spans=None, offset: float = 0.0) -> float:
+    """Seconds of the longest stretch of clear voice that no transcribed word accounts for.
+    spans: (start, end) time of each word piece the engine produced, in audio that had `offset`
+    seconds put in front. Without spans: the longest stretch of clear voice in the take."""
+    rms = frame_rms(audio)
+    if rms.size == 0:
+        return 0.0
+    speech, floor = float(np.percentile(rms, 95)), float(np.percentile(rms, 5))
+    if speech < 2.2 * floor:
+        return 0.0  # one steady sound from start to end (a silent room, a hum, a fan): no voice
+    # Clear voice: near the take's own speech level and well above its quietest moments. Those
+    # are speech themselves when the take is speech from edge to edge, hence the cap.
+    loud = rms >= max(0.2 * speech, min(2.5 * floor, 0.5 * speech), 0.002)
+    for start, end in spans or ():
+        first = int((start - offset - 0.3) / 0.02)
+        last = int((end - offset + 0.4) / 0.02) + 1
+        loud[max(0, first):max(0, last)] = False
+    best = run = gap = 0
+    for hit in loud:
+        if hit:
+            run += 1 + (gap if run else 0)
+            gap = 0
+            best = max(best, run)
+        elif run:
+            gap += 1
+            if gap > 5:  # a pause of more than 100 ms ends the stretch
+                run = gap = 0
+    return best * 0.02
+
+
+_AX_LIB = None
+
+
+def can_type() -> bool:
+    """Typing needs the Accessibility permission; without it macOS silently drops our keystrokes."""
+    global _AX_LIB
+    try:
+        if Quartz.CGPreflightPostEventAccess():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if _AX_LIB is None:
+            import ctypes
+            _AX_LIB = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+            _AX_LIB.AXIsProcessTrusted.restype = ctypes.c_bool
+        return bool(_AX_LIB.AXIsProcessTrusted())
+    except Exception:  # noqa: BLE001
+        return True
 
 
 EN_WORDS = set("""the a an and to of it you i that this for on with can what my me be are do have
@@ -356,7 +446,9 @@ def is_hallucination(text: str) -> bool:
     key = re.sub(r"[^a-z ]", "", text.lower()).strip()
     # Whisper's subtitle-credit hallucinations ("Ondertiteling door de Amara.org gemeenschap").
     # Match only those credits: real speech like "zet de ondertiteling eronder" must pass.
-    if re.match(r"ondertitel\w* (door|ingevoegd)\b", key) or "amaraorg" in key.replace(" ", ""):
+    if len(key.split()) <= 12 and (
+        re.match(r"ondertitel\w* (door|ingevoegd)\b", key) or "amaraorg" in key.replace(" ", "")
+    ):
         return True
     return key in HALLUCINATIONS
 
@@ -384,7 +476,7 @@ CLIPS_DIR = ROOT / ".clips"
 
 
 def keep_clip(sent_audio: np.ndarray | None, raw_audio: np.ndarray, mic_rate: int,
-              text: str, language: str, keep: int = 30) -> None:
+              text: str, language: str, device: str = "unknown", keep: int = 30) -> None:
     try:
         CLIPS_DIR.mkdir(exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -393,12 +485,8 @@ def keep_clip(sent_audio: np.ndarray | None, raw_audio: np.ndarray, mic_rate: in
             write_wav(CLIPS_DIR / f"{stamp}-sent.wav", sent_audio)
         peak = float(np.max(np.abs(raw_audio))) if raw_audio.size else 0.0
         rms = float(np.sqrt(np.mean(np.square(raw_audio)))) if raw_audio.size else 0.0
-        try:
-            dev_name = str(sd.query_devices(kind="input")["name"])
-        except Exception:  # noqa: BLE001
-            dev_name = "unknown"
         info = {
-            "text": text, "language": language, "mic_rate": mic_rate, "device": dev_name,
+            "text": text, "language": language, "mic_rate": mic_rate, "device": device,
             "seconds": round(raw_audio.size / TARGET_SAMPLE_RATE, 2),
             "peak": round(peak, 4), "rms": round(rms, 5),
         }
@@ -658,6 +746,7 @@ class Engines:
         self.parakeet = None
         self.scribe: Scribe | None = None
         self.whisper = Whisper(cfg)
+        self._scribe_off_until = 0.0
 
     def start(self) -> None:
         want_parakeet = (
@@ -710,65 +799,119 @@ class Engines:
         ):
             threading.Thread(target=self.scribe.warm, daemon=True).start()
 
-    def redo_dutch(self, samples: np.ndarray, deadline: float) -> str:
-        """Re-transcribe a Dutch take on Scribe (clearly better Dutch than Parakeet).
-        Returns "" when off, failing, or slower than the deadline, so the caller keeps Parakeet's text."""
-        if self.scribe is None or self.cfg["model"].get("dutch_engine") != "elevenlabs":
+    def _ask_scribe(self, samples: np.ndarray, lang: str, deadline: float, why: str) -> str:
+        """Scribe with a deadline. Returns "" when it fails or is slower than that; it is then left
+        alone for 30 s, so a bad connection costs one wait instead of one per take."""
+        if self.scribe is None or time.monotonic() < self._scribe_off_until:
             return ""
         out: dict = {}
 
         def run() -> None:
             try:
-                out["text"] = self.scribe.transcribe_samples(samples, "nl")
+                out["text"] = self.scribe.transcribe_samples(samples, lang)
             except Exception as exc:  # noqa: BLE001
                 out["error"] = exc
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
         worker.join(deadline)
-        if "error" in out:
-            log(f"Scribe (Dutch) failed ({out['error']}); keeping Parakeet's text")
-        elif worker.is_alive():
-            log(f"Scribe (Dutch) slower than {deadline:.1f}s; keeping Parakeet's text")
-        text = out.get("text", "")
+        if "text" in out:
+            return out["text"]
+        self._scribe_off_until = time.monotonic() + 30
+        problem = f"failed ({out['error']})" if "error" in out else f"slower than {deadline:.1f}s"
+        log(f"Scribe ({why}) {problem}; going on without it")
+        return ""
+
+    def redo_dutch(self, samples: np.ndarray, deadline: float) -> str:
+        """Re-transcribe a Dutch take on Scribe (clearly better Dutch than Parakeet).
+        Returns "" when off, failing, or slower than the deadline, so the caller keeps Parakeet's text."""
+        if self.cfg["model"].get("dutch_engine") != "elevenlabs":
+            return ""
+        text = self._ask_scribe(samples, "nl", deadline, "Dutch")
         if text and text[-1].isalnum():
             text += "."
         return text
 
-    def transcribe_samples(self, samples: np.ndarray, language: str | None = None) -> str:
-        lang = language or self.language
-        order = []
-        first = self.active_engine_name(lang)
-        order.append(first)
-        for cand in ("parakeet", "elevenlabs", "local"):
-            if cand not in order:
-                order.append(cand)
+    def _parakeet_text(self, audio: np.ndarray) -> tuple[str, float]:
+        """Parakeet on the take with noise around it, checked against the audio and decoded again
+        with other padding when speech got no words. Returns (text, seconds of clear speech still
+        without words): the most complete attempt."""
+        tries = []
+        for lead_s, tail_s in PAD_LADDER:
+            raw, spans = self.parakeet.transcribe_timed(pad_with_noise(audio, lead_s, tail_s))
+            text = clean_transcript(raw)
+            if text and spans is None:
+                return text, 0.0  # this library gives no word times, so there is nothing to check
+            missed = unheard_speech(audio, spans if text else None, offset=lead_s)
+            tries.append((round(missed, 1) if text else 1e9, -len(text.split()), len(tries), text, missed))
+            if missed < (MISS_GAP_S if text else MISS_EMPTY_S):
+                break
+        _, _, used, text, missed = min(tries)
+        if len(tries) > 1 and text:
+            first = "heard nothing" if not tries[0][3] else f"skipped {tries[0][4]:.1f}s of speech"
+            now = "complete" if missed < MISS_GAP_S else f"{missed:.1f}s still unheard"
+            log(f"parakeet {first} at first; pass {used + 1} of {len(tries)}: {now}")
+        return text, missed
 
+    def listen(self, samples: np.ndarray, language: str | None = None, rescue: bool = True) -> tuple[str, bool]:
+        """Speech to text. Returns (text, complete); complete is False when clear speech in the take
+        ended up without words. rescue=False: don't try the slower engines when Parakeet hears
+        nothing in a take with speech (live chunks: the whole take is redone instead)."""
+        lang = language or self.language
+        order = [self.active_engine_name(lang)]
+        order += [cand for cand in ("parakeet", "elevenlabs", "local") if cand not in order]
+        complete = True
         for name in order:
+            text = ""
             if name == "parakeet" and self.parakeet is not None:
                 try:
-                    return clean_transcript(self.parakeet.transcribe(samples))
+                    text, missed = self._parakeet_text(samples)
                 except Exception as exc:  # noqa: BLE001
                     log(f"parakeet failed ({exc}); falling back")
+                    continue
+                if text:
+                    return text, missed < MISS_GAP_S
+                if missed < MISS_EMPTY_S:
+                    return "", True  # nothing to hear
+                complete = False
+                if not rescue:
+                    return "", False
+                log(f"parakeet heard nothing in a take with {missed:.1f}s of speech, {len(PAD_LADDER)} times; "
+                    "trying the other engines")
             elif name == "elevenlabs" and self.scribe is not None:
-                try:
-                    return self.scribe.transcribe_samples(samples, lang)
-                except Exception as exc:  # noqa: BLE001
-                    log(f"ElevenLabs failed ({exc}); falling back")
+                if not complete:  # rescue: bounded wait, then on to local Whisper
+                    seconds = samples.size / TARGET_SAMPLE_RATE
+                    text = self._ask_scribe(samples, lang, 2.5 + 0.1 * seconds, "rescue")
+                else:
+                    try:
+                        text = self.scribe.transcribe_samples(samples, lang)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"ElevenLabs failed ({exc}); falling back")
+                        continue
+                if text or complete:
+                    return text, True
             elif name == "local" and self.whisper.available():
                 try:
-                    return self.whisper.transcribe_samples(samples, lang)
+                    text = self.whisper.transcribe_samples(samples, lang)
                 except Exception as exc:  # noqa: BLE001
                     log(f"local Whisper failed ({exc})")
-        return ""
+                    continue
+                if text or complete:
+                    return text, True
+        return "", complete
+
+    def transcribe_samples(self, samples: np.ndarray, language: str | None = None) -> str:
+        return self.listen(samples, language)[0]
 
 
 class LiveChunker:
     """Background pause-aware chunker: transcribes completed speech segments while
-    the user is still talking, so even a 72-second ramble finishes in ~0.1-0.2s after release."""
+    the user is still talking, so even a 72-second ramble finishes in ~0.1-0.2s after release.
+    transcribe_fn(audio) returns (text, complete). A chunk that comes back incomplete is never
+    dropped quietly: the chunker gives up and the caller transcribes the whole take in one piece."""
 
     def __init__(self, transcribe_fn, in_rate: int,
-                 min_s: float = 5.0, pause_s: float = 0.45, max_s: float = 20.0):
+                 min_s: float = 15.0, pause_s: float = 0.45, max_s: float = 30.0):
         self.transcribe_fn = transcribe_fn
         self.in_rate = int(in_rate) if int(in_rate) > 0 else TARGET_SAMPLE_RATE
         self.min_samples = int(min_s * TARGET_SAMPLE_RATE)
@@ -804,8 +947,11 @@ class LiveChunker:
                     continue
                 try:
                     if has_audio(seg):
-                        txt = self.transcribe_fn(normalize_audio(seg))
-                        if txt and not is_hallucination(txt):
+                        txt, complete = self.transcribe_fn(normalize_audio(seg))
+                        if not complete or (txt and is_hallucination(txt)):
+                            log("live chunk missed speech; will redo the full take")
+                            self._failed = True
+                        elif txt:
                             self._results.append(txt)
                 except Exception as exc:  # noqa: BLE001
                     log(f"live chunk failed ({exc}); will redo full take")
@@ -859,8 +1005,6 @@ class LiveChunker:
         split = max(FRAME * 10, buf.size - cut_from_end)
         seg = buf[:split]
         rest = buf[split:]
-        if self._flushed == 0 and seg.size > int(TRIM_START_S * TARGET_SAMPLE_RATE):
-            seg = seg[int(TRIM_START_S * TARGET_SAMPLE_RATE):]
         self._flushed += 1
         self._queue.put(seg)
         self._pending = [rest] if rest.size else []
@@ -910,6 +1054,7 @@ class LiveChunker:
             self._queue.put(None)
 
         if not self._done.wait(timeout) or self._failed:
+            self._cancelled = True  # don't keep decoding chunks next to the full pass that follows
             return None, 0
         return " ".join(self._results).strip(), count
 
@@ -1016,11 +1161,15 @@ class Recorder:
         self.active = False
         self.closing = None
         self.on_chunk = None
+        self.live = threading.Event()  # set once the open microphone has delivered its first sound
+        self.stale = False             # the last stream delivered nothing: start PortAudio afresh
+        self.device = "unknown"        # name of the microphone in use
 
     def _callback(self, indata, frames, time_info, status) -> None:
         if not self.active:
             return
         self.chunks.append(indata.copy())
+        self.live.set()
         if self.on_chunk is not None:
             try:
                 self.on_chunk(indata)
@@ -1037,17 +1186,31 @@ class Recorder:
         return True
 
     def start(self) -> None:
+        if self.stale:
+            self.stale = False
+            sd._terminate()
+            sd._initialize()
+            log(f"microphone reset, now using: {self.device_name()}")
         try:
             self._open()
         except RuntimeError:
             sd._terminate()
             sd._initialize()
             self._open()
-            log(f"microphone changed, now using: {sd.query_devices(kind='input')['name']}")
+            log(f"microphone changed, now using: {self.device_name()}")
+        self.device = self.device_name()
+
+    @staticmethod
+    def device_name() -> str:
+        try:
+            return str(sd.query_devices(kind="input")["name"])
+        except Exception:  # noqa: BLE001
+            return "unknown"
 
     def _open(self) -> None:
         self.chunks = []
         self.level = 0.0
+        self.live.clear()
         self.active = True
         errors = []
         for rate in (48000, 44100, TARGET_SAMPLE_RATE, 32000):
@@ -1102,6 +1265,7 @@ class WhisperApp:
         self.commands: queue.Queue[tuple[str, float]] = queue.Queue()
         self.state = IDLE
         self._starting = False
+        self._begin_stop: str | None = None  # "key" / "released" while the microphone was still opening
         self.pressed_at = 0.0
         self.tap = None
         self._stopping = False
@@ -1113,6 +1277,10 @@ class WhisperApp:
         self.jobs: queue.Queue = queue.Queue()
         self.job_since = None
         self.typed_at = 0.0
+        self._fix_off_until = 0.0
+        self._fix_too_long = (10 ** 9, 0.0)  # (words, when): the local fixer ran out of time on that many
+        self._dead_takes = 0               # takes in a row without any sound from the microphone
+        self._warned: dict[str, float] = {}
         self.processor = threading.Thread(target=self._processor, daemon=True)
         self.watchdog = threading.Thread(target=self._watchdog, daemon=True)
 
@@ -1149,10 +1317,7 @@ class WhisperApp:
                 open_settings("accessibility")
             raise SystemExit(1)
         try:
-            import ctypes as _ct
-            _asvc = _ct.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
-            _asvc.AXIsProcessTrusted.restype = _ct.c_bool
-            _ax = bool(_asvc.AXIsProcessTrusted())
+            _ax = can_type()
             _im = bool(Quartz.CGPreflightListenEventAccess())
             _en = bool(Quartz.CGEventTapIsEnabled(self.tap)) if self.tap is not None else False
             log(f"permissions: accessibility={'yes' if _ax else 'no'} input_monitoring={'yes' if _im else 'no'} tap_enabled={'yes' if _en else 'no'}")
@@ -1380,6 +1545,8 @@ class WhisperApp:
                 return
             flags = Quartz.CGEventGetFlags(event)
             is_down = bool(flags & getattr(Quartz, flag_name))
+            if not is_down and self._starting:
+                self._begin_stop = "released"
             self.commands.put(("trigger_down" if is_down else "trigger_up", now))
             return
 
@@ -1387,8 +1554,10 @@ class WhisperApp:
             keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
             if self.trigger in KEY_TRIGGERS and keycode == KEY_TRIGGERS[self.trigger]:
                 self.commands.put(("trigger_down", now))
-            elif self.state == RECORDING:
+            elif self.state == RECORDING or self._starting:
                 if keycode == KEY_ESC or self.trigger in MODIFIER_TRIGGERS:
+                    if self._starting:
+                        self._begin_stop = "key"
                     self.commands.put(("cancel", now))
             return
 
@@ -1396,6 +1565,8 @@ class WhisperApp:
             if self.trigger in KEY_TRIGGERS:
                 keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
                 if keycode == KEY_TRIGGERS[self.trigger]:
+                    if self._starting:
+                        self._begin_stop = "released"
                     self.commands.put(("trigger_up", now))
 
     # -- worker ------------------------------------------------------------- #
@@ -1422,16 +1593,44 @@ class WhisperApp:
     def _show(self, state: str) -> None:
         if self.hud is not None:
             busy = state == BUSY or self.jobs.unfinished_tasks > 0
-            listening = state == RECORDING or self._starting
-            self.hud.set("listening" if listening else "working" if busy else None)
+            mode = "starting" if self._starting else "listening" if state == RECORDING else "working" if busy else None
+            self.hud.set(mode)
+
+    def _warn(self, key: str, title: str, message: str, pane: str | None = None) -> None:
+        """Tell the user about a problem they have to fix themselves, at most once per 10 minutes."""
+        now = time.monotonic()
+        if now - self._warned.get(key, -1e9) < 600:
+            return
+        self._warned[key] = now
+        notify(title, message, self.cfg)
+        if pane:
+            open_settings(pane)
+
+    def _missed(self, seconds: float, sound: bool) -> None:
+        """A take ends with nothing typed: show it (and say it) instead of just vanishing."""
+        if seconds < 0.8:  # a brush of the key, not a dictation
+            return
+        if self.hud is not None:
+            self.hud.flash("missed", 1.2)
+        if sound:
+            play(self.cfg, SOUND_MISSED)
+
+    def _dead_mic(self, seconds: float) -> None:
+        self._missed(seconds, sound=True)
+        self._dead_takes += 1
+        if self._dead_takes >= 2:
+            self._warn("mic", "Whisper hears no sound",
+                       "Check the microphone under System Settings > Sound > Input.")
 
     def _begin(self, stamp: float) -> None:
         if self.state != IDLE:
             return
-        # Show the pill immediately on key press rather than waiting 150-350 ms
-        # for CoreAudio to finish closing/opening the microphone stream.
+        # The pill shows at once on key press, dimmed. It turns red, and the start sound plays, only
+        # when the microphone really delivers sound (150-350 ms later, longer on Bluetooth), so the
+        # first word is not spoken into a microphone that is still opening, or into a dead one.
+        self._begin_stop = None
         self._starting = True
-        self._show(RECORDING)
+        self._show(self.state)
         try:
             if not self.recorder.ready():
                 return
@@ -1443,30 +1642,67 @@ class WhisperApp:
                 open_settings("microphone")
                 self.state = IDLE
                 return
+
+            lang = self.engines.language
+            self.chunker = None
+            if self.cfg["model"].get("live_chunking", True):
+                self.chunker = LiveChunker(
+                    lambda seg, _lang=lang: self.engines.listen(seg, _lang, rescue=False),
+                    in_rate=self.recorder.rate,
+                    min_s=float(self.cfg["model"].get("chunk_min_seconds", 15.0)),
+                    pause_s=float(self.cfg["model"].get("chunk_pause_seconds", 0.45)),
+                    max_s=float(self.cfg["model"].get("chunk_max_seconds", 30.0)),
+                )
+                self.recorder.on_chunk = self.chunker.feed
+
+            if not self._mic_live(stamp):
+                waited = time.monotonic() - stamp
+                dead = waited >= 1.0 and not self.recorder.live.is_set() and self._begin_stop != "key"
+                self._discard()
+                if dead:  # held for a second or more and the microphone never sent anything
+                    log(f"the microphone sent no sound in {waited:.1f}s; nothing recorded")
+                    self.recorder.stale = True
+                    self._dead_mic(waited)
+                return
             self.state = RECORDING
         finally:
             self._starting = False
         self._show(RECORDING)
         self.pressed_at = stamp
         play(self.cfg, SOUND_START)
-        log("listening…")
-
-        lang = self.engines.language
-        self.chunker = None
-        if self.cfg["model"].get("live_chunking", True):
-            self.chunker = LiveChunker(
-                lambda seg, _lang=lang: self.engines.transcribe_samples(seg, _lang),
-                in_rate=self.recorder.rate,
-                min_s=float(self.cfg["model"].get("chunk_min_seconds", 5.0)),
-                pause_s=float(self.cfg["model"].get("chunk_pause_seconds", 0.45)),
-                max_s=float(self.cfg["model"].get("chunk_max_seconds", 20.0)),
-            )
-            self.recorder.on_chunk = self.chunker.feed
+        log(f"listening… (mic on after {time.monotonic() - stamp:.2f}s)")
 
         # Pre-warm cloud connections while the user is talking (zero post-release TLS wait).
         self.engines.warm_for(lang)
         if self.cleaner is not None and hasattr(self.cleaner, "warm"):
             threading.Thread(target=self.cleaner.warm, daemon=True).start()
+
+    def _mic_live(self, stamp: float) -> bool:
+        """Wait, pill dimmed, until the open microphone delivers sound. False when the key was let
+        go or another key was pressed before that (a brush, a shortcut), or when no sound comes."""
+        up_polls = 0
+        while True:
+            live = self.recorder.live.wait(0.05)
+            if self._begin_stop:
+                return False
+            up_polls = 0 if self._trigger_held() else up_polls + 1
+            if up_polls >= 2:  # let go, and the key-up event was missed
+                self._begin_stop = "released"
+                return False
+            if live and up_polls == 0:
+                return True
+            if live:
+                time.sleep(0.03)  # the key looks up: look once more before believing it
+            elif time.monotonic() - stamp > MIC_LIVE_WAIT_S:
+                return False
+
+    def _discard(self) -> None:
+        """Stop recording and throw the take away."""
+        self.recorder.on_chunk = None
+        if self.chunker is not None:
+            self.chunker.cancel()
+            self.chunker = None
+        self.recorder.stop()
 
     def _end(self, stamp: float) -> None:
         if self.state != RECORDING:
@@ -1481,6 +1717,10 @@ class WhisperApp:
         if held < float(self.cfg["hotkey"]["min_seconds"]) or audio.size == 0:
             if chunker is not None:
                 chunker.cancel()
+            if audio.size == 0 and held >= 1.0:  # cannot happen after _mic_live, but never be silent
+                log(f"the microphone sent no sound at all in {held:.1f}s")
+                self.recorder.stale = True
+                self._dead_mic(held)
             return
         self.jobs.put((audio, self.recorder.rate, chunker, lang))
 
@@ -1502,25 +1742,34 @@ class WhisperApp:
 
     def _process(self, raw_audio: np.ndarray, rate: int, chunker: LiveChunker | None, lang: str) -> None:
         started = time.monotonic()
+        seconds = raw_audio.size / TARGET_SAMPLE_RATE
+        peak = float(np.max(np.abs(raw_audio))) if raw_audio.size else 0.0
         audio = prepare_audio(raw_audio)
         if audio is None:
             if chunker is not None:
                 chunker.cancel()
-            threading.Thread(
-                target=keep_clip, args=(None, raw_audio, rate, "<dropped: no speech>", lang), daemon=True
-            ).start()
-            log("no speech detected")
+            clip = (None, raw_audio, rate, "<dropped: no speech>", lang, self.recorder.device)
+            threading.Thread(target=keep_clip, args=clip, daemon=True).start()
+            log(f"no speech detected ({seconds:.1f}s, loudest sound {peak:.4f})")
+            if peak < DEAD_MIC_PEAK and seconds >= 1.0:
+                self.recorder.stale = True
+                self._dead_mic(seconds)
+            else:
+                self._missed(seconds, sound=False)
             return
+        self._dead_takes = 0
 
         text = ""
         chunk_count = 0
+        complete = True
         if chunker is not None:
             chunked_text, chunk_count = chunker.finish(timeout=15.0)
             if chunked_text:
                 text = chunked_text
 
         if not text:
-            text = self.engines.transcribe_samples(audio, lang)
+            chunk_count = 0
+            text, complete = self.engines.listen(audio, lang)
 
         if text and is_hallucination(text):
             log(f"ignored noise ({text!r})")
@@ -1543,29 +1792,80 @@ class WhisperApp:
             fix_lang = None if lang == "auto" else lang
         if text and self.cleaner is not None and self._needs_cleanup(text, fix_lang or lang):
             fix_started = time.monotonic()
-            text = self.cleaner.fix(text, language=fix_lang)
+            text = self._fix(text, fix_lang)
             fix_s = time.monotonic() - fix_started
             if text != raw_heard:
                 log(f"heard: {raw_heard}")
 
         # Save clip asynchronously off the critical path.
-        threading.Thread(
-            target=keep_clip, args=(audio, raw_audio, rate, raw_heard, lang), daemon=True
-        ).start()
+        clip = (audio, raw_audio, rate, raw_heard, lang, self.recorder.device)
+        threading.Thread(target=keep_clip, args=clip, daemon=True).start()
 
         if not text:
-            log("nothing transcribed")
+            log("nothing transcribed" if complete else "nothing transcribed, although there was speech in the take")
+            self._missed(seconds, sound=not complete)
             return
 
         total_s = time.monotonic() - started
         extra = f" [{chunk_count} chunks]" if chunk_count > 1 else ""
+        if not complete:
+            extra += " [some speech may be missing]"
         if self.cfg["output"]["paste"]:
             log(f"{total_s:.2f}s (stt {speech_s:.2f} + fix {fix_s:.2f}){extra}  {text}")
             self.typed_at = time.monotonic()
             paste_text(text, self.cfg)
             self.typed_at = time.monotonic()
+            if not can_type():  # macOS drops every keystroke without a word
+                log("could not type that: the Accessibility permission is off")
+                self._missed(max(seconds, 0.8), sound=True)
+                self._warn("typing", "Whisper can't type",
+                           "Turn on Whisper under Privacy & Security > Accessibility.", "accessibility")
         else:
             print(text, flush=True)
+
+    def _fix(self, text: str, fix_lang: str | None) -> str:
+        """Grammar fix with a deadline: a slow fixer must never hold the text back.
+        Cloud fixer: past the deadline the text is typed as heard, and the fixer rests for 30 s
+        unless its answer still arrives. Local model: it stops working on a take at the deadline,
+        and for 10 minutes takes that long or longer are typed as heard right away."""
+        words = len(text.split())
+        local = hasattr(self.cleaner, "timeout")
+        budget = min(8.0, 2.0 + 0.06 * words) if local else min(5.0, 2.0 + 0.025 * words)
+        now = time.monotonic()
+        if now < self._fix_off_until:
+            return text
+        if local:
+            too_long, since = self._fix_too_long
+            if words >= too_long and now - since < 600:
+                return text
+            self.cleaner.timeout = budget
+        out: dict = {}
+
+        def run() -> None:
+            try:
+                out["text"] = self.cleaner.fix(text, language=fix_lang)
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = exc
+                return
+            if out.get("late") and out["text"] != text:
+                self._fix_off_until = 0.0  # slow this once, but it works: no need to rest
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(budget + (0.5 if local else 0.0))
+        took = time.monotonic() - now
+        if "text" in out:
+            if local and took >= budget and out["text"] == text:
+                self._fix_too_long = (words, time.monotonic())
+                log(f"grammar fix needs more than {budget:.0f}s for {words} words; typed as heard")
+            return out["text"]
+        self._fix_off_until = time.monotonic() + 30
+        out["late"] = True
+        if out.get("text", text) != text:  # the answer came in this very moment
+            self._fix_off_until = 0.0
+        problem = f"failed ({out['error']})" if "error" in out else f"slower than {budget:.1f}s"
+        log(f"grammar fix {problem}; typed as heard")
+        return text
 
     def _needs_cleanup(self, text: str, lang: str = "en") -> bool:
         if not self.cfg["cleanup"].get("skip_short_takes", True):
@@ -1593,12 +1893,11 @@ class WhisperApp:
 
     def _cancel(self) -> None:
         if self.state == RECORDING:
-            self.recorder.on_chunk = None
-            if self.chunker is not None:
-                self.chunker.cancel()
-                self.chunker = None
-            self.recorder.stop()
-            log("cancelled")
+            lasted = time.monotonic() - self.state_since
+            self._discard()
+            log(f"cancelled after {lasted:.1f}s")
+            if lasted >= 1.0:  # a dictation in progress was thrown away (another key, Esc): say so
+                self._missed(lasted, sound=True)
         self.state = IDLE
 
 
@@ -1667,7 +1966,7 @@ def hud_demo() -> int:
     from hud import Hud
     t0 = time.monotonic()
     hud = Hud(lambda: abs(math.sin((time.monotonic() - t0) * 3)) * 0.8)
-    for mode, seconds in (("listening", 3.0), ("working", 2.0), (None, 0.2)):
+    for mode, seconds in (("starting", 1.0), ("listening", 3.0), ("working", 2.0), (None, 0.2)):
         hud.set(mode)
         end = time.monotonic() + seconds
         while time.monotonic() < end:

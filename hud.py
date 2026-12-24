@@ -1,7 +1,9 @@
 """Tiny floating pill at the bottom of the screen that shows Whisper's state.
 
+starting   -> dim dot + flat bars: key seen, microphone still opening (don't talk yet)
 listening  -> red pulsing dot + live mic level bars
 working    -> amber dot + subtle wave
+missed     -> grey dot + flat bars, shown briefly when a take ended with nothing typed
 None       -> hidden
 
 All AppKit calls happen on the main thread in tick(); other threads only call set().
@@ -144,17 +146,24 @@ class _PillView(AppKit.NSView):
         border.stroke()
 
         listening = self.mode == "listening"
+        idle = self.mode in ("starting", "missed")  # nothing is being heard: flat, dimmed bars
         if listening:
             dot = NSColor.systemRedColor().colorWithAlphaComponent_(0.6 + 0.4 * math.sin(self.phase * 6) ** 2)
+        elif self.mode == "starting":
+            dot = NSColor.systemRedColor().colorWithAlphaComponent_(0.35)
+        elif self.mode == "missed":
+            dot = NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.45)
         else:
             dot = NSColor.systemOrangeColor()
         dot.setFill()
         NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(12, H / 2 - 4, 8, 8)).fill()
 
-        NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.92).setFill()
+        NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.35 if idle else 0.92).setFill()
         x = 30
         for i, level in enumerate(self.levels):
-            if not listening:
+            if idle:
+                level = 0.0
+            elif not listening:
                 level = 0.15 + 0.35 * (1 + math.sin(self.phase * 7 - i * 0.8)) / 2
             h = 4 + level * 18
             NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
@@ -172,6 +181,8 @@ class Hud:
         self.level_source = level_source or (lambda: 0.0)
         self.tag = ""                  # e.g. "EN" / "NL"
         self.want: str | None = None   # written by any thread
+        self.flash_mode: str | None = None  # shown for a moment whenever nothing else is wanted
+        self.flash_until = 0.0
         self.shown: str | None = None  # main thread only
         self._levels = [0.0] * BARS
         self._last_sample = 0.0
@@ -181,6 +192,17 @@ class Hud:
         if mode == self.want:
             return
         self.want = mode
+        if mode is not None:
+            self.flash_until = 0.0  # a new take replaces a flash that was still showing
+        self._wake()
+
+    def flash(self, mode: str, seconds: float) -> None:
+        """Show `mode` for a moment (any thread), unless something else is going on."""
+        self.flash_mode = mode
+        self.flash_until = time.monotonic() + seconds
+        self._wake()
+
+    def _wake(self) -> None:
         # Wake the main-thread pump() immediately instead of waiting up to 100 ms.
         try:
             ev = NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
@@ -193,9 +215,9 @@ class Hud:
 
     @property
     def active(self) -> bool:
-        return self.shown is not None or self.want is not None
+        return self.shown is not None or self.want is not None or time.monotonic() < self.flash_until
 
-    def _create_panel(self) -> None:
+    def _create_panel(self, mode: str) -> None:
         # Build a fresh NSPanel on each appearance. Reusing a long-lived
         # orderOut'd panel across native Full-Screen Spaces triggers a macOS
         # WindowServer bug where the panel gets trapped on an inactive Space
@@ -221,6 +243,7 @@ class Hud:
             | AppKit.NSWindowCollectionBehaviorIgnoresCycle
         )
         view = _PillView.alloc().initWithFrame_(NSMakeRect(0, 0, W, H))
+        view.mode = mode
         view.levels = list(self._levels)
         panel.setContentView_(view)
         self._place(panel)
@@ -239,6 +262,8 @@ class Hud:
     def tick(self) -> None:
         """Call often (~30 Hz) from the main thread."""
         mode = self.want
+        if mode is None and time.monotonic() < self.flash_until:
+            mode = self.flash_mode
         if mode is None:
             if self.panel is not None or self.shown is not None:
                 self._destroy_panel()
@@ -259,7 +284,7 @@ class Hud:
 
         if needs_panel:
             self._destroy_panel()
-            self._create_panel()
+            self._create_panel(mode)
         elif mode != self.shown:
             self.panel.orderFrontRegardless()
 
