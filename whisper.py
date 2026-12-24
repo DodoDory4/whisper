@@ -794,7 +794,7 @@ class Engines:
         return "local"
 
     def warm_for(self, language: str | None = None) -> None:
-        if self.scribe is not None and (
+        if self.scribe is not None and time.monotonic() >= self._scribe_off_until and (
             self.active_engine_name(language) == "elevenlabs" or self.cfg["model"].get("dutch_engine") == "elevenlabs"
         ):
             threading.Thread(target=self.scribe.warm, daemon=True).start()
@@ -844,8 +844,8 @@ class Engines:
                 return text, 0.0  # this library gives no word times, so there is nothing to check
             missed = unheard_speech(audio, spans if text else None, offset=lead_s)
             tries.append((round(missed, 1) if text else 1e9, -len(text.split()), len(tries), text, missed))
-            if missed < (MISS_GAP_S if text else MISS_EMPTY_S):
-                break
+            if text and missed < MISS_GAP_S:
+                break  # no words at all: always try the other paddings too, they cost next to nothing
         _, _, used, text, missed = min(tries)
         if len(tries) > 1 and text:
             first = "heard nothing" if not tries[0][3] else f"skipped {tries[0][4]:.1f}s of speech"
@@ -1265,7 +1265,8 @@ class WhisperApp:
         self.commands: queue.Queue[tuple[str, float]] = queue.Queue()
         self.state = IDLE
         self._starting = False
-        self._begin_stop: str | None = None  # "key" / "released" while the microphone was still opening
+        # ("released" | "key", when): what ended a take while its microphone was still opening
+        self._begin_stop: tuple[str, float] | None = None
         self.pressed_at = 0.0
         self.tap = None
         self._stopping = False
@@ -1278,7 +1279,9 @@ class WhisperApp:
         self.job_since = None
         self.typed_at = 0.0
         self._fix_off_until = 0.0
-        self._fix_too_long = (10 ** 9, 0.0)  # (words, when): the local fixer ran out of time on that many
+        self._fix_misses = 0                 # deadline misses in a row (cloud fixer)
+        self._fix_slow = 0                   # words of the take the local fixer just ran out of time on
+        self._fix_too_long = (10 ** 9, 0.0)  # (words, when): it did so twice in a row, up to that many words
         self._dead_takes = 0               # takes in a row without any sound from the microphone
         self._warned: dict[str, float] = {}
         self.processor = threading.Thread(target=self._processor, daemon=True)
@@ -1461,7 +1464,7 @@ class WhisperApp:
                 if self.state != RECORDING:
                     up_polls, asked_end_at = 0, None
                 elif asked_end_at is None:
-                    typed_during_take = self.typed_at >= self.state_since
+                    typed_during_take = self.typed_at >= self.pressed_at
                     up_polls = 0 if typed_during_take or self._trigger_held() else up_polls + 1
                     if up_polls >= 2:
                         log("watchdog: key is up but still listening; finishing the take")
@@ -1546,7 +1549,7 @@ class WhisperApp:
             flags = Quartz.CGEventGetFlags(event)
             is_down = bool(flags & getattr(Quartz, flag_name))
             if not is_down and self._starting:
-                self._begin_stop = "released"
+                self._begin_stop = ("released", now)
             self.commands.put(("trigger_down" if is_down else "trigger_up", now))
             return
 
@@ -1557,7 +1560,7 @@ class WhisperApp:
             elif self.state == RECORDING or self._starting:
                 if keycode == KEY_ESC or self.trigger in MODIFIER_TRIGGERS:
                     if self._starting:
-                        self._begin_stop = "key"
+                        self._begin_stop = ("key", now)
                     self.commands.put(("cancel", now))
             return
 
@@ -1566,7 +1569,7 @@ class WhisperApp:
                 keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
                 if keycode == KEY_TRIGGERS[self.trigger]:
                     if self._starting:
-                        self._begin_stop = "released"
+                        self._begin_stop = ("released", now)
                     self.commands.put(("trigger_up", now))
 
     # -- worker ------------------------------------------------------------- #
@@ -1608,7 +1611,7 @@ class WhisperApp:
 
     def _missed(self, seconds: float, sound: bool) -> None:
         """A take ends with nothing typed: show it (and say it) instead of just vanishing."""
-        if seconds < 0.8:  # a brush of the key, not a dictation
+        if seconds < 0.4:  # a brush of the key, not a dictation
             return
         if self.hud is not None:
             self.hud.flash("missed", 1.2)
@@ -1631,6 +1634,7 @@ class WhisperApp:
         self._begin_stop = None
         self._starting = True
         self._show(self.state)
+        opened = None
         try:
             if not self.recorder.ready():
                 return
@@ -1642,6 +1646,7 @@ class WhisperApp:
                 open_settings("microphone")
                 self.state = IDLE
                 return
+            opened = time.monotonic()
 
             lang = self.engines.language
             self.chunker = None
@@ -1655,16 +1660,30 @@ class WhisperApp:
                 )
                 self.recorder.on_chunk = self.chunker.feed
 
-            if not self._mic_live(stamp):
-                waited = time.monotonic() - stamp
-                dead = waited >= 1.0 and not self.recorder.live.is_set() and self._begin_stop != "key"
+            if not self._mic_live(stamp, opened):
+                now = time.monotonic()
+                why, at = self._begin_stop or ("", now)
+                held = at - stamp
+                # Dead: the stream was open for a second or more and never delivered anything.
+                dead = not self.recorder.live.is_set() and now - opened >= 1.0
                 self._discard()
-                if dead:  # held for a second or more and the microphone never sent anything
-                    log(f"the microphone sent no sound in {waited:.1f}s; nothing recorded")
+                if dead:
                     self.recorder.stale = True
-                    self._dead_mic(waited)
+                if why == "key":  # Option plus another key: a shortcut, not a dictation
+                    pass
+                elif dead:
+                    log(f"the microphone sent no sound in {now - opened:.1f}s; nothing recorded")
+                    self._dead_mic(held)
+                elif held >= 0.3:  # shorter is a brush of the key: not worth a line
+                    log(f"the key was let go after {held:.2f}s, before the microphone was on; nothing recorded")
+                    if held >= 0.8:  # long enough to have been a dictation: say that nothing was typed
+                        self._missed(held, sound=True)
                 return
             self.state = RECORDING
+        except Exception:
+            if opened is not None:  # never leave a microphone open behind an error
+                self._discard()
+            raise
         finally:
             self._starting = False
         self._show(RECORDING)
@@ -1677,24 +1696,28 @@ class WhisperApp:
         if self.cleaner is not None and hasattr(self.cleaner, "warm"):
             threading.Thread(target=self.cleaner.warm, daemon=True).start()
 
-    def _mic_live(self, stamp: float) -> bool:
+    def _mic_live(self, stamp: float, opened: float) -> bool:
         """Wait, pill dimmed, until the open microphone delivers sound. False when the key was let
         go or another key was pressed before that (a brush, a shortcut), or when no sound comes."""
         up_polls = 0
-        while True:
+        while not self._begin_stop:
             live = self.recorder.live.wait(0.05)
             if self._begin_stop:
-                return False
-            up_polls = 0 if self._trigger_held() else up_polls + 1
+                break
+            # Our own typing (the take before this one) upsets the system's idea of which keys are
+            # down, so while that can happen only the real key-up event counts (see _watchdog too).
+            typing = self.jobs.unfinished_tasks > 0 or self.typed_at >= stamp
+            up_polls = 0 if typing or self._trigger_held() else up_polls + 1
             if up_polls >= 2:  # let go, and the key-up event was missed
-                self._begin_stop = "released"
-                return False
+                self._begin_stop = ("released", time.monotonic())
+                break
             if live and up_polls == 0:
                 return True
             if live:
                 time.sleep(0.03)  # the key looks up: look once more before believing it
-            elif time.monotonic() - stamp > MIC_LIVE_WAIT_S:
-                return False
+            elif time.monotonic() - opened > MIC_LIVE_WAIT_S:
+                break
+        return False
 
     def _discard(self) -> None:
         """Stop recording and throw the take away."""
@@ -1825,9 +1848,10 @@ class WhisperApp:
 
     def _fix(self, text: str, fix_lang: str | None) -> str:
         """Grammar fix with a deadline: a slow fixer must never hold the text back.
-        Cloud fixer: past the deadline the text is typed as heard, and the fixer rests for 30 s
-        unless its answer still arrives. Local model: it stops working on a take at the deadline,
-        and for 10 minutes takes that long or longer are typed as heard right away."""
+        Cloud fixer: past the deadline the text is typed as heard and the fixer rests for 30 s,
+        unless its answer still arrives (one slow answer is no reason to rest; two in a row are).
+        Local model: it stops working on a take at the deadline; when that happens twice in a
+        row, takes that long or longer are typed as heard right away for 10 minutes."""
         words = len(text.split())
         local = hasattr(self.cleaner, "timeout")
         budget = min(8.0, 2.0 + 0.06 * words) if local else min(5.0, 2.0 + 0.025 * words)
@@ -1855,14 +1879,21 @@ class WhisperApp:
         worker.join(budget + (0.5 if local else 0.0))
         took = time.monotonic() - now
         if "text" in out:
+            self._fix_misses = 0
             if local and took >= budget and out["text"] == text:
-                self._fix_too_long = (words, time.monotonic())
+                if self._fix_slow:
+                    self._fix_too_long = (max(words, self._fix_slow), time.monotonic())
+                self._fix_slow = words
                 log(f"grammar fix needs more than {budget:.0f}s for {words} words; typed as heard")
+            else:
+                self._fix_slow = 0
             return out["text"]
+        self._fix_misses += 1
         self._fix_off_until = time.monotonic() + 30
-        out["late"] = True
-        if out.get("text", text) != text:  # the answer came in this very moment
-            self._fix_off_until = 0.0
+        if self._fix_misses < 2:
+            out["late"] = True
+            if out.get("text", text) != text:  # the answer came in this very moment
+                self._fix_off_until = 0.0
         problem = f"failed ({out['error']})" if "error" in out else f"slower than {budget:.1f}s"
         log(f"grammar fix {problem}; typed as heard")
         return text

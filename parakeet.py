@@ -192,7 +192,17 @@ class Parakeet:
             self._has_times = self._times_work()
         return True
 
-    def _times_work(self) -> bool:
+    def _check_times_later(self) -> None:
+        """The test phrase could not be made just now (right after login, say): try once more."""
+        def again() -> None:
+            if self._ctx:
+                self._has_times = self._times_work(retry=False)
+                self.log(f"parakeet: word-time check, second try: {'ok' if self._has_times else 'still failing'}")
+        timer = threading.Timer(120, again)
+        timer.daemon = True
+        timer.start()
+
+    def _times_work(self, retry: bool = True) -> bool:
         """Decode a spoken test phrase and check that the word times make sense on this Mac's
         library. It runs before Whisper says it is ready, so if a wrong library version crashes
         here, the updater sees a failed start and goes back to the previous version. Whatever
@@ -202,20 +212,22 @@ class Parakeet:
                 wav = Path(tmp) / "check.wav"
                 subprocess.run(
                     ["say", "-o", str(wav), "--file-format=WAVE", "--data-format=LEI16@16000", "one two three four five"],
-                    check=True, capture_output=True, timeout=20,
+                    check=True, capture_output=True, timeout=8,
                 )
                 with wave.open(str(wav), "rb") as fh:
                     if fh.getnchannels() != 1 or fh.getframerate() != 16000 or fh.getsampwidth() != 2:
                         raise ValueError("unexpected test audio format")
                     speech = np.frombuffer(fh.readframes(fh.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
             quiet = np.random.default_rng(0).normal(0.0, 0.0005, 8000).astype(np.float32)  # 0.5 s
-            text, spans = self.transcribe_timed(np.concatenate((quiet, speech, quiet)))
+            text, spans = self.transcribe_timed(np.concatenate((quiet, speech, quiet)), unchecked=True)
             end = 0.5 + speech.size / 16000.0
             if spans and spans[0][0] >= 0.3 and 0.5 * end <= spans[-1][1] <= end + 0.5:
                 return True
             problem = f"got {spans[:1]}..{spans[-1:]} in {end:.1f}s of test speech" if spans else f"no word times (heard {text!r})"
         except Exception as exc:  # noqa: BLE001
             problem = str(exc)
+            if retry:
+                self._check_times_later()
         self.log(f"parakeet: word-time check failed ({problem}); the skipped-speech check is off")
         return False
 
@@ -223,9 +235,10 @@ class Parakeet:
         """Transcribe 16 kHz mono float32 audio directly from memory."""
         return self.transcribe_timed(samples)[0]
 
-    def transcribe_timed(self, samples: np.ndarray) -> tuple[str, list[tuple[float, float]] | None]:
+    def transcribe_timed(self, samples: np.ndarray, unchecked: bool = False) -> tuple[str, list[tuple[float, float]] | None]:
         """Like transcribe(), plus the (start, end) time in seconds of every token it produced.
-        The times are None when this library cannot provide them (or they look wrong)."""
+        The times are None when this library cannot provide them (or they look wrong).
+        unchecked: read the times even though they have not passed the startup check (the check itself)."""
         if not self._ctx or self._lib is None:
             raise RuntimeError("parakeet engine is not loaded")
         audio = np.ascontiguousarray(samples, dtype=np.float32).ravel()
@@ -244,7 +257,7 @@ class Parakeet:
                 raise RuntimeError(f"parakeet_full returned {rc}")
             n = self._lib.parakeet_full_n_segments(self._ctx)
             parts = []
-            spans: list[tuple[float, float]] | None = [] if self._has_times else None
+            spans: list[tuple[float, float]] | None = [] if self._has_times or unchecked else None
             for i in range(n):
                 raw = self._lib.parakeet_full_get_segment_text(self._ctx, i)
                 if raw:

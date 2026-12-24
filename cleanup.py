@@ -338,6 +338,10 @@ class GroqCleaner:
         self.down_until = 0.0  # Groq just failed: go straight to the fallback until then
 
     def warm(self) -> None:
+        if time.monotonic() < self.down_until:  # Groq is being skipped: get its stand-in ready instead
+            if hasattr(self.fallback, "warm"):
+                self.fallback.warm()
+            return
         self.http.warm()
 
     def _ask(self, text: str, language: str | None = None) -> str:
