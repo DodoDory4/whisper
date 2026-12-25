@@ -154,28 +154,34 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
 
 
 _player = None  # a waiting shell that starts afplay for us
+_player_lock = threading.Lock()
 
 
 def play(cfg: dict, sound: str) -> None:
     """Play a sound; "" only gets the helper ready. The sound is started by a helper that is
-    already waiting, never by this program: starting a program holds up all our threads for a
-    few ms, the microphone's audio thread too. That cost a bit of every recording, and when it
-    hit the moment the microphone was stopping, macOS stalled the stop for 5 s."""
+    already waiting, never by this program: starting a program holds up all our threads for
+    some 6 ms (measured), the microphone's audio thread too. That cost a bit of every recording,
+    and when it hit the moment the microphone was stopping, macOS stalled the stop for 5 s.
+    Never raises: a sound must not break a take."""
     global _player
     if not cfg["ui"]["sounds"]:
         return
-    try:
-        if _player is None or _player.poll() is not None:
-            _player = subprocess.Popen(
-                ["/bin/sh", "-c", 'while IFS= read -r f; do (afplay "$f" >/dev/null 2>&1 &); done'],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        if sound:
-            os.write(_player.stdin.fileno(), (sound + "\n").encode())
-    except Exception:  # noqa: BLE001 - a sound must never break a take
-        _player = None
-        if sound:
-            subprocess.Popen(["afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with _player_lock:
+        try:
+            if _player is None or _player.poll() is not None:
+                _player = subprocess.Popen(
+                    ["/bin/sh", "-c", 'while IFS= read -r f; do (afplay "$f" </dev/null >/dev/null 2>&1 &); done'],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            if sound:
+                os.write(_player.stdin.fileno(), (sound + "\n").encode())
+        except Exception:  # noqa: BLE001
+            _player = None
+            try:
+                if sound:
+                    subprocess.Popen(["afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def notify(title: str, message: str, cfg: dict | None = None) -> None:
@@ -1255,17 +1261,18 @@ class Recorder:
         rms = float(np.sqrt(np.mean(np.square(indata))))
         self.level = min(1.0, (rms * 14) ** 0.6)
 
-    def ready(self) -> bool:
+    def ready(self, gone=lambda: False) -> bool:
         """Before a new take: wait until the last microphone stream is closed. macOS can stall a
-        close for 5 s (see stop); only one that outlasts that means the microphone is stuck."""
-        if self.closing is None or self.closing.is_set():
-            return True
-        left = self.closing_since + MIC_REOPEN_WAIT_S - time.monotonic()
-        if self.closing.wait(max(left, 0.5)):
-            return True
-        self.wedged = True
-        log("microphone still not closed; restarting")
-        return False
+        close for 5 s (see stop); only one that outlasts that means the microphone is stuck
+        (`wedged`). Also False, without that, as soon as `gone()` says the key press is over."""
+        while self.closing is not None and not self.closing.wait(0.05):
+            if time.monotonic() - self.closing_since > MIC_REOPEN_WAIT_S:
+                self.wedged = True
+                log("microphone still not closed; restarting")
+                return False
+            if gone():
+                return False
+        return True
 
     def start(self) -> None:
         if self.stale:
@@ -1319,22 +1326,24 @@ class Recorder:
             def close() -> None:
                 try:
                     stream.stop()
-                    halted.set()
-                    stream.close()
                 except Exception:  # noqa: BLE001
                     pass
                 halted.set()
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
                 done.set()
                 if time.monotonic() - began > 0.3:
                     log(f"microphone took {time.monotonic() - began:.1f}s to close")
 
             threading.Thread(target=close, daemon=True).start()
             self.closing, self.closing_since = done, began
-            # Nothing else until the microphone has stopped (10-20 ms). While it stops, its audio
-            # thread must not have to wait for this program, or macOS stalls the stop for 5 s and
-            # the next take cannot start: it did when we went straight on to the audio and the pop.
+            # Nothing else until the microphone has stopped. While it stops, its audio thread must
+            # not have to wait for this program, or macOS stalls the stop for 5 s and the next take
+            # cannot start: it did when the pop sound was started in that very moment (see play).
             halted.wait(MIC_HALT_WAIT_S)
-            if wait and not done.wait(MIC_CLOSE_TIMEOUT_S):
+            if wait and not done.wait(max(0.0, began + MIC_CLOSE_TIMEOUT_S - time.monotonic())):
                 log("microphone slow to close; checking again before the next take")
         if not chunks:
             return np.zeros(0, dtype=np.float32)
@@ -1739,7 +1748,9 @@ class WhisperApp:
         self._show(self.state)
         opened = None
         try:
-            if not self.recorder.ready():
+            if not self.recorder.ready(lambda: self._press_ended(stamp)):
+                if not self.recorder.wedged:  # the key was let go while the last take's microphone was still closing
+                    self._gave_up(stamp, None)
                 return
             if self._press_ended(stamp):
                 self._gave_up(stamp, None)
