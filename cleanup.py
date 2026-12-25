@@ -9,8 +9,10 @@ from __future__ import annotations
 import atexit
 import http.client
 import json
+import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -148,10 +150,28 @@ class Cleaner:
         self.timeout = 10.0  # seconds one fix may take; the app lowers it to its deadline per take
         self.timed_out = False  # the last fix ran out of that time
 
+    def _stop_leftovers(self) -> None:
+        """A llama-server with our model whose Whisper is gone (it then belongs to process 1) still
+        holds 2-3 GB of memory. One was found on 25 Dec 2026; how it got left is not known."""
+        try:
+            listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="],
+                                     capture_output=True, text=True, timeout=5).stdout
+        except Exception:  # noqa: BLE001
+            return
+        for line in listing.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and parts[1] == "1" and "llama-server" in parts[2] and str(self.model) in parts[2]:
+                try:
+                    os.kill(int(parts[0]), signal.SIGTERM)
+                    self.log(f"stopped a grammar fixer left behind by an earlier run (pid {parts[0]})")
+                except (OSError, ValueError):
+                    pass
+
     def start(self) -> bool:
         binary = shutil.which("llama-server")
         if not binary or not self.model.exists():
             return False
+        self._stop_leftovers()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]

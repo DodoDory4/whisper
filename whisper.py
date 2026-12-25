@@ -73,7 +73,7 @@ MAX_RECORD_S = 180
 OWN_EVENT = 0x4D524D52
 MAX_BUSY_S = 60
 MIC_CLOSE_TIMEOUT_S = 1.5
-MIC_HALT_WAIT_S = 0.15    # a take's end waits this long for the microphone to stop before anything else
+MIC_HALT_WAIT_S = 0.15    # longest a take's end waits for the microphone's audio thread to go quiet
 MIC_REOPEN_WAIT_S = 6.5   # macOS gives up on a stalled stop after 5 s; a close that outlasts that is stuck
 MIC_LIVE_WAIT_S = 5.0   # longest the pill stays dim, waiting for a freshly opened microphone's first sound
 MIC_DEAD_S = 2.0        # open this long without any sound: dead (Bluetooth can take over a second to start)
@@ -1243,12 +1243,15 @@ class Recorder:
         self.active = False
         self.closing = None
         self.closing_since = 0.0
+        self.heard_at = 0.0   # when the audio thread last called
+        self.cycle = 0        # and with how many frames
         self.on_chunk = None
         self.live = threading.Event()  # set once the open microphone has delivered its first sound
         self.stale = False             # the last stream delivered nothing: start PortAudio afresh
         self.device = "unknown"        # name of the microphone in use
 
     def _callback(self, indata, frames, time_info, status) -> None:
+        self.heard_at, self.cycle = time.monotonic(), frames
         if not self.active:
             return
         self.chunks.append(indata.copy())
@@ -1334,15 +1337,21 @@ class Recorder:
                 except Exception:  # noqa: BLE001
                     pass
                 done.set()
-                if time.monotonic() - began > 0.3:
+                if time.monotonic() - began > 1.0:  # 0.15-0.3 s is normal
                     log(f"microphone took {time.monotonic() - began:.1f}s to close")
 
             threading.Thread(target=close, daemon=True).start()
             self.closing, self.closing_since = done, began
-            # Nothing else until the microphone has stopped. While it stops, its audio thread must
-            # not have to wait for this program, or macOS stalls the stop for 5 s and the next take
-            # cannot start: it did when the pop sound was started in that very moment (see play).
-            halted.wait(MIC_HALT_WAIT_S)
+            # Nothing else until the microphone's audio thread has gone quiet: no call for over two
+            # of its cycles, some 25 ms (the stop call itself only returns after 150-300 ms). If
+            # that thread has to wait for this program while it stops, macOS stalls the stop for
+            # 5 s and the next take cannot start: it did when the pop sound was started in that
+            # very moment (see play).
+            cycle = self.cycle / self.rate if self.cycle and self.rate else 0.011
+            quiet = min(max(2.2 * cycle, 0.02), max(0.06, 1.2 * cycle))  # long cycles (Bluetooth): at least one
+            while (not halted.is_set() and time.monotonic() - began < MIC_HALT_WAIT_S
+                   and time.monotonic() - self.heard_at < quiet):
+                time.sleep(0.002)
             if wait and not done.wait(max(0.0, began + MIC_CLOSE_TIMEOUT_S - time.monotonic())):
                 log("microphone slow to close; checking again before the next take")
         if not chunks:
