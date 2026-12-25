@@ -73,7 +73,8 @@ MAX_RECORD_S = 180
 OWN_EVENT = 0x4D524D52
 MAX_BUSY_S = 60
 MIC_CLOSE_TIMEOUT_S = 1.5
-MIC_REOPEN_WAIT_S = 3.0
+MIC_HALT_WAIT_S = 0.15    # a take's end waits this long for the microphone to stop before anything else
+MIC_REOPEN_WAIT_S = 6.5   # macOS gives up on a stalled stop after 5 s; a close that outlasts that is stuck
 MIC_LIVE_WAIT_S = 5.0   # longest the pill stays dim, waiting for a freshly opened microphone's first sound
 MIC_DEAD_S = 2.0        # open this long without any sound: dead (Bluetooth can take over a second to start)
 
@@ -152,10 +153,29 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     return cfg
 
 
+_player = None  # a waiting shell that starts afplay for us
+
+
 def play(cfg: dict, sound: str) -> None:
+    """Play a sound; "" only gets the helper ready. The sound is started by a helper that is
+    already waiting, never by this program: starting a program holds up all our threads for a
+    few ms, the microphone's audio thread too. That cost a bit of every recording, and when it
+    hit the moment the microphone was stopping, macOS stalled the stop for 5 s."""
+    global _player
     if not cfg["ui"]["sounds"]:
         return
-    subprocess.Popen(["afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        if _player is None or _player.poll() is not None:
+            _player = subprocess.Popen(
+                ["/bin/sh", "-c", 'while IFS= read -r f; do (afplay "$f" >/dev/null 2>&1 &); done'],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        if sound:
+            os.write(_player.stdin.fileno(), (sound + "\n").encode())
+    except Exception:  # noqa: BLE001 - a sound must never break a take
+        _player = None
+        if sound:
+            subprocess.Popen(["afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def notify(title: str, message: str, cfg: dict | None = None) -> None:
@@ -1216,6 +1236,7 @@ class Recorder:
         self.wedged = False
         self.active = False
         self.closing = None
+        self.closing_since = 0.0
         self.on_chunk = None
         self.live = threading.Event()  # set once the open microphone has delivered its first sound
         self.stale = False             # the last stream delivered nothing: start PortAudio afresh
@@ -1235,11 +1256,16 @@ class Recorder:
         self.level = min(1.0, (rms * 14) ** 0.6)
 
     def ready(self) -> bool:
-        if self.closing is not None and not self.closing.wait(MIC_REOPEN_WAIT_S):
-            self.wedged = True
-            log("microphone still not closed; restarting")
-            return False
-        return True
+        """Before a new take: wait until the last microphone stream is closed. macOS can stall a
+        close for 5 s (see stop); only one that outlasts that means the microphone is stuck."""
+        if self.closing is None or self.closing.is_set():
+            return True
+        left = self.closing_since + MIC_REOPEN_WAIT_S - time.monotonic()
+        if self.closing.wait(max(left, 0.5)):
+            return True
+        self.wedged = True
+        log("microphone still not closed; restarting")
+        return False
 
     def start(self) -> None:
         if self.stale:
@@ -1287,18 +1313,27 @@ class Recorder:
         chunks, self.chunks = self.chunks, []
         self.level = 0.0
         if stream is not None:
-            done = threading.Event()
+            halted, done = threading.Event(), threading.Event()
+            began = time.monotonic()
 
             def close() -> None:
                 try:
                     stream.stop()
+                    halted.set()
                     stream.close()
                 except Exception:  # noqa: BLE001
                     pass
+                halted.set()
                 done.set()
+                if time.monotonic() - began > 0.3:
+                    log(f"microphone took {time.monotonic() - began:.1f}s to close")
 
             threading.Thread(target=close, daemon=True).start()
-            self.closing = done
+            self.closing, self.closing_since = done, began
+            # Nothing else until the microphone has stopped (10-20 ms). While it stops, its audio
+            # thread must not have to wait for this program, or macOS stalls the stop for 5 s and
+            # the next take cannot start: it did when we went straight on to the audio and the pop.
+            halted.wait(MIC_HALT_WAIT_S)
             if wait and not done.wait(MIC_CLOSE_TIMEOUT_S):
                 log("microphone slow to close; checking again before the next take")
         if not chunks:
@@ -1359,6 +1394,7 @@ class WhisperApp:
             signal.signal(sig, self._stop)
         self.thread.start()
         self.processor.start()
+        play(self.cfg, "")  # get the sound helper ready now, not in the middle of the first take
 
         trigger = str(self.cfg["hotkey"]["trigger"]).lower()
         if trigger not in MODIFIER_TRIGGERS and trigger not in KEY_TRIGGERS:
