@@ -18,12 +18,20 @@ restart_ok() {  # restart Whisper and wait up to 90 s for a fresh "ready —" li
   return 1
 }
 
+fetch_newest() {  # right after waking up or logging in there is often no network yet: keep trying for 3 minutes
+  for _ in $(seq 1 18); do
+    git fetch -q origin 2>/dev/null && return 0
+    sleep 10
+  done
+  git fetch -q origin  # last try; this one says what is wrong
+}
+
 main() {  # in a function so bash has read the whole file before git changes it
   cd "$(dirname "$0")"
   local applied bad target
   applied=$(cat .git/whisper-applied 2>/dev/null || git rev-parse HEAD)
   bad=$(cat .git/whisper-bad 2>/dev/null || true)
-  git fetch -q origin
+  fetch_newest
   target=$(git rev-parse "@{u}")
   if [ "${1:-}" != "--force" ]; then
     [ "$target" != "$applied" ] || exit 0
