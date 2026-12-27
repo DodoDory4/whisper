@@ -1,12 +1,23 @@
 #!/bin/bash
 # Python packages + models Whisper needs. Used by install.sh and update.sh; safe to re-run.
+# A Python environment that works is left alone (no network needed). A missing or broken one
+# is built anew beside it, and takes its place only once it works.
 set -euo pipefail
 cd "$(dirname "$0")"
 for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [ -x "$b" ] && eval "$("$b" shellenv)"; done
 
-[ -x .venv/bin/python ] || "$(brew --prefix)/opt/python@3.13/bin/python3.13" -m venv .venv
-.venv/bin/pip install -q --upgrade pip
-.venv/bin/pip install -q numpy sounddevice pyobjc-framework-Quartz pyobjc-framework-Cocoa pyobjc-framework-AVFoundation
+works() { "$1/bin/python" -c 'import numpy, sounddevice, AppKit, Quartz, AVFoundation' >/dev/null 2>&1; }
+if ! works .venv; then
+  echo "   building Whisper's Python environment"
+  rm -rf .venv.new
+  "$(brew --prefix)/opt/python@3.13/bin/python3.13" -m venv .venv.new
+  .venv.new/bin/python -m pip install -q numpy sounddevice pyobjc-framework-Quartz pyobjc-framework-Cocoa pyobjc-framework-AVFoundation
+  works .venv.new || { echo "   the new environment does not work; the old one stays"; rm -rf .venv.new; exit 1; }
+  rm -rf .venv.old
+  [ ! -e .venv ] || mv .venv .venv.old
+  mv .venv.new .venv
+  rm -rf .venv.old
+fi
 
 mkdir -p models
 get() {  # name url
