@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 import time
@@ -36,13 +35,18 @@ def app_pids() -> list[int]:
     return [int(p) for p in out.split()]
 
 
-def last_dictations(count: int = 8) -> list[str]:
-    log = Path.home() / "Library" / "Logs" / "whisper.log"
-    if not log.exists():
-        return []
-    takes = [l.rstrip() for l in log.read_text(errors="replace").splitlines()
-             if re.search(r"\[whisper\] \d+\.\d+s ", l)]
-    return takes[-count:]
+def last_takes(count: int = 8) -> list[str]:
+    """The last dictations as numbers (never what was said)."""
+    import store
+    lines = []
+    for row in store.Stats().rows()[-count:]:
+        when = time.strftime("%m-%d %H:%M", time.localtime(row.get("at", 0)))
+        if "total" in row:
+            lines.append(f"{when}  {row['total']:.2f}s after the key was let go "
+                         f"(heard in {row.get('stt', 0):.2f}s, tidied in {row.get('fix', 0):.2f}s)  {row.get('words', 0)} words")
+        else:
+            lines.append(f"{when}  nothing typed ({row.get('outcome', '?')})")
+    return lines
 
 
 def wav_seconds(path: Path) -> float:
@@ -112,12 +116,12 @@ def main() -> int:
                 ok = ok and whisper.text_language(out) == "nl"
             line(label, f"{time.monotonic() - t:.2f}s  {out[:60]!r}", OK if ok else BAD)
 
-    takes = last_dictations()
-    print("\nYour last dictations (from the log)")
+    takes = last_takes()
+    print("\nYour last dictations (numbers only)")
     if not takes:
         print("  none yet — hold Right Option, say a sentence, let go")
     for take in takes:
-        print("  " + take.replace("[whisper] ", "", 1))
+        print("  " + take)
 
     print()
     if problems:

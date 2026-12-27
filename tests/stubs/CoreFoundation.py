@@ -1,2 +1,2 @@
-CFRunLoopAddSource = CFRunLoopGetCurrent = CFRunLoopRunInMode = None
-kCFRunLoopCommonModes = kCFRunLoopDefaultMode = None
+CFRunLoopAddSource = CFRunLoopGetCurrent = CFRunLoopRun = CFRunLoopStop = None
+kCFRunLoopCommonModes = None

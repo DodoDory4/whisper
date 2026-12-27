@@ -44,10 +44,15 @@ import store
 from CoreFoundation import (
     CFRunLoopAddSource,
     CFRunLoopGetCurrent,
-    CFRunLoopRunInMode,
+    CFRunLoopRun,
+    CFRunLoopStop,
     kCFRunLoopCommonModes,
-    kCFRunLoopDefaultMode,
 )
+
+try:
+    from objc import autorelease_pool
+except ImportError:  # the checks that run without a Mac
+    from contextlib import nullcontext as autorelease_pool
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.toml"
@@ -70,8 +75,12 @@ MODIFIER_TRIGGERS = {
     "fn": (63, "kCGEventFlagMaskSecondaryFn"),
 }
 KEY_TRIGGERS = {"f13": 105, "f14": 107, "f15": 113, "f16": 106, "f17": 64, "f18": 79, "f19": 80}
+TRIGGER_TITLES = {"right_option": "Right Option", "left_option": "Left Option", "right_command": "Right Command",
+                  "right_control": "Right Control", "fn": "Fn (Globe)", **{key: key.upper() for key in KEY_TRIGGERS}}
 
 WATCHDOG_POLL_S = 0.15
+WATCHDOG_IDLE_S = 5.0     # between its checks while nothing is going on (a key press wakes it at once)
+MAIN_STUCK_S = 30.0       # the main thread (island, menu) not answering for this long: restart
 MAX_RECORD_S = 180
 OWN_EVENT = 0x4D524D52
 MAX_BUSY_S = 60
@@ -609,10 +618,52 @@ def front_app() -> str:
     """Name of the app in front ("Mail"); "" when it can't be told."""
     try:
         import AppKit
-        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
-        return str(app.localizedName() or "") if app is not None else ""
+        with autorelease_pool():  # (asked from threads that have none of their own)
+            app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+            return str(app.localizedName() or "") if app is not None else ""
     except Exception:  # noqa: BLE001
         return ""
+
+
+def current_commit() -> str:
+    """Short id of the installed version ("08c6a1a"); "" when this folder is not a git checkout."""
+    try:
+        done = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True, timeout=5)
+        return done.stdout.strip() if done.returncode == 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+_core_audio = None
+
+
+def audio_devices():
+    """What macOS has for sound right now, as CoreAudio's own numbers: (its default microphone,
+    every device). None when that can't be told. PortAudio only looks when it starts, so a
+    change here means it has to be started afresh (Recorder.refresh). Takes 0.04 ms."""
+    global _core_audio
+    try:
+        import ctypes
+        import ctypes.util
+        if _core_audio is None:
+            _core_audio = ctypes.CDLL(ctypes.util.find_library("CoreAudio")
+                                      or "/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+
+        def read(what: bytes) -> tuple:
+            # (property, scope "global", element 0) of the system object, which is number 1
+            address = (ctypes.c_uint32 * 3)(int.from_bytes(what, "big"), int.from_bytes(b"glob", "big"), 0)
+            size = ctypes.c_uint32(0)
+            if _core_audio.AudioObjectGetPropertyDataSize(1, address, 0, None, ctypes.byref(size)) != 0:
+                raise OSError(what)
+            ids = (ctypes.c_uint32 * max(1, size.value // 4))()
+            if _core_audio.AudioObjectGetPropertyData(1, address, 0, None, ctypes.byref(size), ids) != 0:
+                raise OSError(what)
+            return tuple(ids[: size.value // 4])
+
+        return read(b"dIn "), read(b"dev#")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def mic_kind(name: str) -> str:
@@ -1287,6 +1338,9 @@ class Recorder:
         self.live = threading.Event()  # set once the open microphone has delivered its first sound
         self.stale = False             # the last stream delivered nothing: start PortAudio afresh
         self.device = "unknown"        # name of the microphone in use
+        self.wanted = ""               # the microphone picked in the menu; "" = the one macOS uses
+        self.lock = threading.Lock()   # PortAudio is started afresh, and read for the menu, by one thread at a time
+        self._seen = None              # macOS's sound devices when PortAudio last looked (audio_devices)
 
     def _callback(self, indata, frames, time_info, status) -> None:
         self.heard_at, self.cycle = time.monotonic(), frames
@@ -1315,27 +1369,70 @@ class Recorder:
                 return False
         return True
 
-    def start(self) -> None:
-        if self.stale:
-            self.stale = False
-            sd._terminate()
-            sd._initialize()
-            log(f"microphone reset, now using: {self.device_name()}")
-        try:
-            self._open()
-        except RuntimeError:
-            sd._terminate()
-            sd._initialize()
-            self._open()
-            log(f"microphone changed, now using: {self.device_name()}")
-        self.device = self.device_name()
+    def refresh(self) -> None:
+        """PortAudio lists the sound devices once, when it starts: a microphone connected later
+        is not in its list, and "the one macOS uses" stays what it was then. So when macOS's own
+        list has changed since, PortAudio is started afresh (1 ms). Only between takes, with
+        self.lock held."""
+        now = audio_devices()
+        if now is None or now == self._seen:
+            return
+        if self.stream is not None or (self.closing is not None and not self.closing.is_set()):
+            return  # a microphone is open or still closing: next time
+        sd._terminate()
+        sd._initialize()
+        if self._seen is not None:
+            log(f"the Mac's sound devices changed; microphone now: {self.device_name()}")
+        self._seen = now
 
-    @staticmethod
-    def device_name() -> str:
+    def start(self) -> None:
+        with self.lock:
+            if self.stale:
+                self.stale = False
+                sd._terminate()
+                sd._initialize()
+                self._seen = audio_devices() or self._seen
+                log(f"microphone reset, now using: {self.device_name()}")
+            else:
+                self.refresh()
+            try:
+                self._open()
+            except RuntimeError:
+                sd._terminate()
+                sd._initialize()
+                self._open()
+                log(f"microphone changed, now using: {self.device_name()}")
+            self.device = self.device_name()
+
+    def _device(self):
+        """PortAudio's number for the microphone picked in the menu. None: the one macOS uses
+        (also while the picked one is not connected)."""
+        if self.wanted:
+            try:
+                for index, device in enumerate(sd.query_devices()):
+                    if device["max_input_channels"] > 0 and device["name"] == self.wanted:
+                        return index
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
+    def device_name(self) -> str:
         try:
-            return str(sd.query_devices(kind="input")["name"])
+            index = self._device()
+            found = sd.query_devices(index) if index is not None else sd.query_devices(kind="input")
+            return str(found["name"])
         except Exception:  # noqa: BLE001
             return "unknown"
+
+    def microphones(self) -> tuple[list[str], str]:
+        """For the menu: the names of all microphones, and of the one macOS uses."""
+        with self.lock:
+            self.refresh()
+            try:
+                names = [str(d["name"]) for d in sd.query_devices() if d["max_input_channels"] > 0]
+                return names, str(sd.query_devices(kind="input")["name"])
+            except Exception:  # noqa: BLE001
+                return [], ""
 
     def _open(self) -> None:
         self.chunks = []
@@ -1343,10 +1440,11 @@ class Recorder:
         self.live.clear()
         self.active = True
         errors = []
+        device = self._device()
         for rate in (48000, 44100, TARGET_SAMPLE_RATE, 32000):
             try:
                 stream = sd.InputStream(
-                    channels=1, samplerate=rate, dtype="float32", callback=self._callback,
+                    device=device, channels=1, samplerate=rate, dtype="float32", callback=self._callback,
                 )
                 stream.start()
                 self.stream, self.rate = stream, rate
@@ -1357,12 +1455,15 @@ class Recorder:
 
     def stop(self, wait: bool = True) -> np.ndarray:
         self.active = False
-        stream, self.stream = self.stream, None
+        stream = self.stream
+        halted, done = threading.Event(), threading.Event()
+        began = time.monotonic()
+        if stream is not None:  # "closing" before the stream is let go: PortAudio is never restarted under it (refresh)
+            self.closing, self.closing_since = done, began
+        self.stream = None
         chunks, self.chunks = self.chunks, []
         self.level = 0.0
         if stream is not None:
-            halted, done = threading.Event(), threading.Event()
-            began = time.monotonic()
 
             def close() -> None:
                 try:
@@ -1379,7 +1480,6 @@ class Recorder:
                     log(f"microphone took {time.monotonic() - began:.1f}s to close")
 
             threading.Thread(target=close, daemon=True).start()
-            self.closing, self.closing_since = done, began
             # Nothing else until the microphone's audio thread has gone quiet: no call for over two
             # of its cycles, some 25 ms (the stop call itself only returns after 150-300 ms). If
             # that thread has to wait for this program while it stops, macOS stalls the stop for
@@ -1410,15 +1510,28 @@ class WhisperApp:
         self.engines = Engines(cfg)
         self.recorder = Recorder()
         self.commands: queue.Queue[tuple[str, float]] = queue.Queue()
+        self._wake = threading.Event()  # ends the watchdog's long wait while nothing is going on
         self.state = IDLE
         self._starting = False
         self._release_at = 0.0  # when the trigger key was last let go
         self._other_at = 0.0    # when another key was last pressed (Option plus a key is a shortcut)
         self.pressed_at = 0.0
         self.tap = None
+        self._tap_loop = None           # the keyboard listener's own run loop
+        self._heard_key = False
         self._stopping = False
         self._lock = None
         self.hud = None
+        self.menu = None
+        self.app = None
+        self.cleaner = None
+        self.trigger = str(cfg["hotkey"]["trigger"]).lower()
+        self.commit = ""
+        self._loading = False           # run() sets it until the speech model and grammar fixer are loaded
+        self._cleaned = False
+        self._cleanup_lock = threading.Lock()
+        self._ping_at = None            # when the main thread was last asked to answer; None: it has
+        self._pong_at = time.monotonic()
         self.chunker: LiveChunker | None = None
         self.state_since = time.monotonic()
         self.thread = threading.Thread(target=self._worker, daemon=True)
@@ -1444,28 +1557,28 @@ class WhisperApp:
 
     @state.setter
     def state(self, value: str) -> None:
-        if value != getattr(self, "_state", None):
+        changed = value != getattr(self, "_state", None)
+        if changed:
             self.state_since = time.monotonic()
         self._state = value
+        if changed:
+            self._wake.set()
 
     def run(self) -> None:
         self._lock = acquire_lock()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, self._stop)
+        if self.trigger not in TRIGGER_TITLES:
+            raise SystemExit(f"unknown trigger {self.trigger!r}")
+        self._watch_signals()
+        self._loading = True
         self.thread.start()
-        self.processor.start()
         play(self.cfg, "")  # get the sound helper ready now, not in the middle of the first take
 
-        trigger = str(self.cfg["hotkey"]["trigger"]).lower()
-        if trigger not in MODIFIER_TRIGGERS and trigger not in KEY_TRIGGERS:
-            raise SystemExit(f"unknown trigger {trigger!r}")
-        self.trigger = trigger
-
+        state = load_state()
         self.engines.language = load_language(self.engines.language)
-        self.engines.start()
-        log(f"speech to text: {self.engines.active_engine_name()} (language={self.engines.language})")
+        self.recorder.wanted = str(state.get("mic") or "")
+        self.history.enabled = state.get("history") is not False
 
-        if not self._install_tap():
+        if not self._start_tap():
             log("no keyboard access — grant Accessibility + Input Monitoring")
             if not os.environ.get("WHISPER_INSTALLING"):  # install.sh retries quietly while she flips the switches
                 notify("Whisper needs permission", "Grant Accessibility and Input Monitoring, then restart.")
@@ -1480,45 +1593,65 @@ class WhisperApp:
                 Quartz.CGRequestListenEventAccess()
         except Exception as exc:  # noqa: BLE001
             log(f"permission check error: {exc}")
-        self.watchdog.start()
 
         import hud as ui
+        self.ui = ui
         self.app = ui.ensure_app()
         if self.cfg["ui"].get("hud", True):
             try:
-                self.hud = ui.Hud(lambda: self.recorder.level)
+                self.hud = ui.Island(lambda: self.recorder.level, on_click=self._island_clicked)
                 self.hud.tag = self.engines.language.upper()
             except Exception as exc:  # noqa: BLE001
                 log(f"hud disabled: {exc}")
-
-        self.cleaner = self._init_cleaner()
         try:
-            self.menu = ui.MenuBar(LANGUAGES, self.engines.language, self.set_language, self._stop)
+            self.menu = ui.MenuBar(self)
         except Exception as exc:  # noqa: BLE001
             log(f"menu bar disabled: {exc}")
-
-        log(f"language: {LANGUAGES.get(self.engines.language, self.engines.language)} (switch in the menu bar)")
-        ensure_microphone_access()
-        log(f"ready — hold {trigger.replace('_', ' ').title()} and talk")
-        log("ctrl-c to quit")
-
+        self.watchdog.start()
+        threading.Thread(target=self._load, daemon=True).start()
         try:
-            while not self._stopping:
-                busy = self.hud is not None and self.hud.active
-                ui.pump(self.app, 1 / 30 if busy else 0.1)
-                if self.hud is not None:
-                    try:
-                        self.hud.tick()
-                    except Exception as exc:  # noqa: BLE001
-                        log(f"hud error: {exc}")
+            ui.run(self.app, on_terminate=self._cleanup)
         finally:
             log("bye")
-            self._remove_tap()
-            self.engines.stop()
-            if self.cleaner is not None and hasattr(self.cleaner, "stop"):
-                self.cleaner.stop()
-            if self.recorder.stream is not None:
-                self.recorder.stop()
+            self._cleanup()
+
+    def _load(self) -> None:
+        """The slow part of starting (the speech model, and up to a minute and a half for the
+        grammar fixer on a Mac that runs it itself) happens beside the main thread: the menu bar
+        and the island are there from the first moment, and a take spoken meanwhile waits in line."""
+        try:
+            self.commit = current_commit()
+            log(f"Whisper {VERSION}" + (f" ({self.commit})" if self.commit else ""))
+            self.engines.start()
+            log(f"speech to text: {self.engines.active_engine_name()} (language={self.engines.language})")
+            self.cleaner = self._init_cleaner()
+            log(f"language: {LANGUAGES.get(self.engines.language, self.engines.language)} (switch in the menu bar)")
+            ensure_microphone_access()
+            self._loading = False
+            self.processor.start()
+            left = self.pending.leftovers()
+            if left:
+                self.jobs.put(("recover", left))
+            log(f"ready — hold {self.trigger.replace('_', ' ').title()} and talk")
+        except BaseException as exc:  # noqa: BLE001 - a start that fails must end the program, not leave half of one
+            log(f"could not start: {exc!r}")
+            self._force_exit(0, 1)
+
+    def _watch_signals(self) -> None:
+        """Ctrl-C and `kill` end Whisper cleanly. The main thread sits in macOS's own loop, where
+        Python never gets round to a signal handler, so the signal comes through a pipe to a
+        thread that does."""
+        read_end, write_end = os.pipe()
+        os.set_blocking(write_end, False)
+        signal.set_wakeup_fd(write_end, warn_on_full_buffer=False)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: None)  # (the pipe does the work)
+
+        def wait() -> None:
+            os.read(read_end, 1)
+            self._stop()
+
+        threading.Thread(target=wait, daemon=True).start()
 
     def _init_cleaner(self):
         if not self.cfg["cleanup"].get("enabled", True):
@@ -1537,6 +1670,7 @@ class WhisperApp:
             if model.exists():
                 log("loading local grammar fixer…")
                 local_cleaner = Cleaner(model, log, names)
+                local_cleaner.idle = lambda: self.recorder.stream is None  # (a dead one is restarted between takes)
                 if not local_cleaner.start():
                     local_cleaner = None
 
@@ -1561,21 +1695,53 @@ class WhisperApp:
         return local_cleaner
 
     def _stop(self, signum=None, frame=None) -> None:
+        if self._stopping:
+            return
         self._stopping = True
+        self._wake.set()
         threading.Thread(target=self._force_exit, args=(5.0, 0), daemon=True).start()
+        if self.app is not None:
+            self.ui.stop(self.app)  # run() goes on behind ui.run and cleans up
+
+    def quit(self) -> None:
+        self._stop()
+
+    def _stop_helpers(self) -> None:
+        """End the programs Whisper started (the local Whisper server, the grammar fixer): they
+        hold gigabytes of memory and must never outlive it."""
+        for owner, name in ((getattr(self.engines, "whisper", None), "stop_server"), (self.cleaner, "stop")):
+            try:
+                if hasattr(owner, name):
+                    getattr(owner, name)()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _cleanup(self) -> None:
+        """The tidy end, once, whichever way Whisper stops: Quit in the menu, a signal, or macOS
+        ending the app (logging out), which never comes back to Python."""
+        with self._cleanup_lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
+        self._stopping = True
+        self._wake.set()
+        try:
+            self._remove_tap()
+        except Exception:  # noqa: BLE001
+            pass
+        self._stop_helpers()
+        try:
+            if self.recorder.stream is not None:
+                self.recorder.stop()
+            if self.jobs.unfinished_tasks == 0:  # (never pull the speech model from under a take being read)
+                self.engines.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _force_exit(self, delay: float, code: int) -> None:
         time.sleep(delay)
         log("forcing exit")
-        try:
-            self.engines.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        if getattr(self, "cleaner", None) is not None and hasattr(self.cleaner, "stop"):
-            try:
-                self.cleaner.stop()
-            except Exception:  # noqa: BLE001
-                pass
+        self._stop_helpers()
         os._exit(code)
 
     def _restart(self, why: str) -> None:
@@ -1601,7 +1767,14 @@ class WhisperApp:
         asked_end_at = None
         tap_warned = False
         while not self._stopping:
-            time.sleep(WATCHDOG_POLL_S)
+            if (self.state == IDLE and not self._starting and self.jobs.unfinished_tasks == 0
+                    and self.commands.empty()):
+                self._wake.wait(WATCHDOG_IDLE_S)  # nothing going on: sleep until a key is pressed
+            else:
+                time.sleep(WATCHDOG_POLL_S)
+            self._wake.clear()
+            if self._stopping:
+                return
             try:
                 if self.tap is not None:
                     if not Quartz.CGEventTapIsEnabled(self.tap):
@@ -1634,8 +1807,115 @@ class WhisperApp:
                 busy_for = now - self.job_since if self.job_since else 0
                 if busy_for > MAX_BUSY_S:
                     self._restart(f"Whisper was stuck working for {busy_for:.0f} s, so it is restarting.")
+                self._check_main(now)
             except Exception as exc:  # noqa: BLE001
                 log(f"watchdog error: {exc}")
+
+    def _check_main(self, now: float) -> None:
+        """The main thread draws the island and runs the menu. Ask it to answer every few seconds;
+        when it has not for half a minute and nothing is being dictated, start afresh."""
+        if self.app is None:
+            return
+        if self._ping_at is None:
+            if now - self._pong_at >= WATCHDOG_IDLE_S - 0.5:
+                self._ping_at = now
+                self.ui.on_main(self._pong)
+        elif (now - self._ping_at > MAIN_STUCK_S and self.state == IDLE and not self._starting
+              and self.jobs.unfinished_tasks == 0):
+            self._restart("Whisper's menu stopped answering, so it is restarting.")
+
+    def _pong(self) -> None:
+        self._ping_at, self._pong_at = None, time.monotonic()
+
+    # -- what the menu bar shows and changes (hud.MenuBar calls these, on the main thread) -- #
+
+    languages = LANGUAGES
+
+    @property
+    def language(self) -> str:
+        return self.engines.language
+
+    def recent(self) -> list[dict]:
+        return self.history.items()
+
+    def clear_history(self) -> None:
+        self.history.clear()
+
+    def microphones(self) -> tuple[list[str], str, str]:
+        """(all microphones, the one picked or "" for the one macOS uses, the one macOS uses)."""
+        names, default = self.recorder.microphones()
+        return names, self.recorder.wanted if self.recorder.wanted in names else "", default
+
+    def set_microphone(self, name: str) -> None:
+        self.recorder.wanted = name
+        self._dead_takes = 0
+        save_state(mic=name)
+        log(f"microphone picked in the menu: {name or 'the one macOS uses'}")
+
+    def dictionary(self) -> list[str]:
+        return list(self.cfg["model"].get("dictionary") or [])
+
+    def set_dictionary(self, words: list[str]) -> None:
+        self.cfg["model"]["dictionary"] = list(words)
+        save_state(dictionary=list(words))
+        fixer = self.cleaner
+        while fixer is not None:  # the grammar fixer, and the ones it falls back on
+            fixer.names = list(words)
+            fixer = getattr(fixer, "fallback", None)
+        log(f"dictionary: {len(words)} words")
+
+    def switches(self) -> dict:
+        return {
+            "sounds": ("Sounds", bool(self.cfg["ui"]["sounds"])),
+            "fix": ("Tidy up grammar and filler words", bool(self.cfg["cleanup"].get("enabled", True))),
+            "history": ("Keep recent dictations", self.history.enabled),
+        }
+
+    def set_switch(self, key: str, on: bool) -> None:
+        if key == "sounds":
+            self.cfg["ui"]["sounds"] = on
+        elif key == "fix":
+            self.cfg["cleanup"]["enabled"] = on
+            if on and self.cleaner is None and not self._loading:  # it was off when Whisper started
+                threading.Thread(target=lambda: setattr(self, "cleaner", self._init_cleaner()), daemon=True).start()
+        elif key == "history":
+            self.history.enabled = on
+            if not on:
+                self.history.clear()
+        else:
+            return
+        save_state(**{key: on})
+        log(f"{key}: {'on' if on else 'off'} (menu bar)")
+
+    def triggers(self) -> tuple[dict, str]:
+        shown = {key: title for key, title in TRIGGER_TITLES.items() if key in MODIFIER_TRIGGERS or key == self.trigger}
+        return shown, self.trigger
+
+    def set_trigger(self, key: str) -> None:
+        if key in TRIGGER_TITLES and self.state == IDLE and not self._starting:
+            self.trigger = key
+            self.cfg["hotkey"]["trigger"] = key
+            save_state(trigger=key)
+            log(f"key to hold: {TRIGGER_TITLES[key]}")
+
+    def hint(self) -> str:
+        return f"Hold {TRIGGER_TITLES.get(self.trigger, self.trigger)} to dictate"
+
+    def health(self) -> tuple[bool, str]:
+        """Is everything working, and one line about it."""
+        if self._loading:
+            return False, "Starting up…"
+        if not can_type():
+            return False, "Can't type: allow Whisper under Accessibility"
+        if self.tap is None or not Quartz.CGEventTapIsEnabled(self.tap):
+            return False, "The keyboard listener is off: quit and reopen Whisper"
+        if self._dead_takes >= 2:
+            return False, f"No sound from {self.recorder.device}"
+        return True, f"Version {VERSION}" + (f" · {self.commit}" if self.commit else "") + " · all checks passed"
+
+    def _island_clicked(self) -> None:
+        if self.menu is not None:
+            self.menu.open()
 
     def set_language(self, code: str) -> None:
         if code not in LANGUAGES:
@@ -1647,6 +1927,23 @@ class WhisperApp:
         if getattr(self, "menu", None) is not None:
             self.menu.show(code)
         log(f"language: {LANGUAGES[code]} (stt={self.engines.active_engine_name(code)})")
+
+    def _start_tap(self) -> bool:
+        """The keyboard listener gets a thread and a run loop of its own, so a busy main thread
+        (drawing, a menu held open, loading) never delays a key press."""
+        started = threading.Event()
+
+        def listen() -> None:
+            ok = self._install_tap()
+            if ok:
+                self._tap_loop = CFRunLoopGetCurrent()
+            started.set()
+            if ok:
+                CFRunLoopRun()
+
+        threading.Thread(target=listen, daemon=True).start()
+        started.wait(10)
+        return self.tap is not None
 
     def _install_tap(self) -> bool:
         mask = (
@@ -1663,7 +1960,8 @@ class WhisperApp:
                 log("keyboard listener was paused by macOS; re-enabled")
                 return event
             try:
-                self._handle(event_type, event)
+                with autorelease_pool():  # (this thread's loop has none of its own)
+                    self._handle(event_type, event)
             except Exception as exc:  # noqa: BLE001
                 log(f"event error: {exc}")
             return event
@@ -1689,11 +1987,17 @@ class WhisperApp:
             Quartz.CGEventTapEnable(self.tap, False)
             Quartz.CFMachPortInvalidate(self.tap)
             self.tap = None
+        if self._tap_loop is not None:
+            CFRunLoopStop(self._tap_loop)
+            self._tap_loop = None
 
     def _handle(self, event_type, event) -> None:
         now = time.monotonic()
         if Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData) == OWN_EVENT:
             return
+        if not self._heard_key:  # (says in the log that the listener really gets the keys; never which)
+            self._heard_key = True
+            log("keyboard listener: hearing keys")
 
         if event_type == Quartz.kCGEventFlagsChanged:
             if self.trigger not in MODIFIER_TRIGGERS:
@@ -1706,6 +2010,7 @@ class WhisperApp:
             if not is_down:
                 self._release_at = now
             self.commands.put(("trigger_down" if is_down else "trigger_up", now))
+            self._wake.set()
             return
 
         if event_type == Quartz.kCGEventKeyDown:
@@ -1714,6 +2019,7 @@ class WhisperApp:
                 # A key that is held down repeats itself; only the first one is a press.
                 if not Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat):
                     self.commands.put(("trigger_down", now))
+                    self._wake.set()
             elif keycode == KEY_ESC or self.trigger in MODIFIER_TRIGGERS:
                 self._other_at = now
                 if self.state == RECORDING or self._starting:
@@ -1766,21 +2072,23 @@ class WhisperApp:
         if pane:
             open_settings(pane)
 
-    def _missed(self, seconds: float, sound: bool, why: str = "") -> None:
+    def _missed(self, seconds: float, sound: bool, why: str = "", action: str = "") -> None:
         """A take ends with nothing typed: show it (and say it) instead of just vanishing.
         sound=True: there was something to type and it did not arrive, so the island says so in words."""
         if seconds < 0.4:  # a brush of the key, not a dictation
             return
         if self.hud is not None:
             if sound:
-                self.hud.flash("missed", 2.6, text=why or "Didn't catch that — try again")
+                self.hud.flash("missed", 4.0 if action else 2.6, text=why or "Didn't catch that — try again", action=action)
             else:
                 self.hud.flash("missed", 1.2)
         if sound:
             play(self.cfg, SOUND_MISSED)
 
     def _dead_mic(self, seconds: float) -> None:
-        self._missed(seconds, sound=True, why=f"No sound from {self.recorder.device}")
+        # (a click on "Switch" opens the menu, where the microphone is picked)
+        self._missed(seconds, sound=True, why=f"No sound from {self.recorder.device}",
+                     action="Switch" if self.menu is not None else "")
         self.stats.add(outcome="dead_mic", v=VERSION, audio=seconds, mic=mic_kind(self.recorder.device))
         self._dead_takes += 1
         if self._dead_takes >= 2:
@@ -1825,7 +2133,7 @@ class WhisperApp:
 
             lang = self.engines.language
             self.chunker = None
-            if self.cfg["model"].get("live_chunking", True):
+            if self.cfg["model"].get("live_chunking", True) and not self._loading:
                 self.chunker = LiveChunker(
                     lambda seg, _lang=lang: self.engines.listen(seg, _lang, rescue=False),
                     in_rate=self.recorder.rate,
@@ -2092,7 +2400,8 @@ class WhisperApp:
             if not can_type():  # macOS drops every keystroke without a word
                 log("could not type that: the Accessibility permission is off")
                 outcome = "not_typed"
-                self._missed(max(seconds, 0.8), sound=True, why="Couldn't type it — it's kept in the menu")
+                self._missed(max(seconds, 0.8), sound=True,
+                             why="Couldn't type it — it's kept in the menu" if item is not None else "Couldn't type it")
                 self._warn("typing", "Whisper can't type",
                            "Turn on Whisper under Privacy & Security > Accessibility.", "accessibility")
             elif self.hud is not None:
@@ -2254,16 +2563,27 @@ def doctor(cfg: dict) -> int:
 
 
 def hud_demo() -> int:
+    """Show the island's states one after the other:  ./whisper --hud-demo"""
     import math
-    from hud import Hud
+    import hud as ui
+    app = ui.ensure_app()
     t0 = time.monotonic()
-    hud = Hud(lambda: abs(math.sin((time.monotonic() - t0) * 3)) * 0.8)
-    for mode, seconds in (("starting", 1.0), ("listening", 3.0), ("working", 2.0), (None, 0.2)):
-        hud.set(mode)
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1 / 30, False)
-            hud.tick()
+    island = ui.Island(lambda: abs(math.sin((time.monotonic() - t0) * 3)) * 0.8)
+    island.tag = "EN"
+
+    def show() -> None:
+        for mode, seconds in (("starting", 1.0), ("listening", 3.0), ("working", 2.0)):
+            island.set(mode)
+            time.sleep(seconds)
+        island.set(None)
+        island.flash("done", 1.2, words=12)
+        time.sleep(1.8)
+        island.flash("missed", 3.0, text="No sound from the microphone", action="Switch")
+        time.sleep(3.8)
+        ui.stop(app)
+
+    threading.Thread(target=show, daemon=True).start()
+    ui.run(app)
     return 0
 
 
@@ -2303,7 +2623,7 @@ def main() -> int:
             paste_text(text, cfg)
         return 0
 
-    WhisperApp(cfg).run()
+    WhisperApp(apply_settings(cfg)).run()
     return 0
 
 

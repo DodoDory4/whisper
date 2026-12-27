@@ -736,4 +736,94 @@ lc.stop(); lc._revived_at = -1e9; starts.clear(); lc.fix("x"); time.sleep(0.3)
 check("local fixer: never started again after Whisper began to quit", starts == [])
 check("API errors are logged by kind only", C._error_kind({"error": {"type": "rate limit", "message": "secret words here"}}) == "rate_limit" and C._error_kind("x") == "" and C._error_kind({"error": "boom"}) == "")
 
+# 17. the menu bar's choices, the microphone list, the watchdog's long wait, the tidy end
+class Fixer:
+    def __init__(self, fallback=None): self.names = ["x"]; self.fallback = fallback; self.stopped = 0
+    def stop(self): self.stopped += 1
+app = W.WhisperApp(W.merge(cfg, {})); app.hud = Hud(); inner = Fixer(); app.cleaner = Fixer(inner)
+app.history.add("One to forget.")
+app.set_dictionary(["Malaga", "Dory"])
+check("menu: dictionary saved, and handed to the fixer and the one it falls back on", W.load_state()["dictionary"] == ["Malaga", "Dory"]
+      and app.cleaner.names == ["Malaga", "Dory"] and inner.names == ["Malaga", "Dory"] and app.dictionary() == ["Malaga", "Dory"])
+app.set_switch("sounds", False); app.set_switch("history", False); app.set_switch("fix", False); app.set_switch("banana", True)
+st = W.load_state()
+check("menu: switches saved and applied; history off also forgets", st["sounds"] is False and st["history"] is False and st["fix"] is False and "banana" not in st
+      and app.cfg["ui"]["sounds"] is False and app.history.enabled is False and app.cfg["cleanup"]["enabled"] is False and app.history.items() == []
+      and app.switches()["history"][1] is False, st)
+app.set_switch("history", True); app.set_trigger("fn")
+check("menu: the key to hold changes at once", app.trigger == "fn" and W.load_state()["trigger"] == "fn" and app.hint() == "Hold Fn (Globe) to dictate" and app.triggers()[1] == "fn"
+      and "f13" not in app.triggers()[0] and "right_option" in app.triggers()[0])
+app.state = W.RECORDING; app.set_trigger("right_option")
+check("menu: but not in the middle of a take", app.trigger == "fn"); app.state = W.IDLE
+app.set_microphone("USB mic")
+check("menu: microphone saved", W.load_state()["mic"] == "USB mic" and app.recorder.wanted == "USB mic")
+app.menu = object(); app.recorder.device = "Built-in"; app._dead_mic(2.0)
+check("dead microphone: the island names it and offers the menu", app.hud.info == {"text": "No sound from Built-in", "action": "Switch"}, app.hud.info)
+realQ, real_can = W.Quartz, W.can_type
+W.Quartz = type("Q", (), {"CGEventTapIsEnabled": staticmethod(lambda tap: tap == "on")}); W.can_type = lambda: True
+app.tap = "on"; app.commit = "abc1234"; app._dead_takes = 0
+check("health: all is well", app.health() == (True, f"Version {W.VERSION} · abc1234 · all checks passed"), app.health())
+app._dead_takes = 2; h1 = app.health(); app._dead_takes = 0; app.tap = "off"; h2 = app.health(); app.tap = "on"
+W.can_type = lambda: False; h3 = app.health(); app._loading = True; h4 = app.health(); app._loading = False
+check("health: says what is wrong", h1 == (False, "No sound from Built-in") and not h2[0] and "listener" in h2[1] and not h3[0] and "Accessibility" in h3[1] and h4 == (False, "Starting up…"), (h1, h2, h3, h4))
+W.Quartz, W.can_type = realQ, real_can
+
+class FakeSD:
+    def __init__(self):
+        self.resets = 0; self.opened = []
+        self.devices = [{"name": "Built-in", "max_input_channels": 1}, {"name": "Speakers", "max_input_channels": 0}, {"name": "USB mic", "max_input_channels": 2}]
+    def query_devices(self, device=None, kind=None):
+        return self.devices[0] if kind == "input" else self.devices[device] if device is not None else list(self.devices)
+    def _terminate(self): self.resets += 1
+    def _initialize(self): pass
+    def InputStream(self, **kw): self.opened.append(kw); return realsd.InputStream()
+realsd, real_devices = W.sd, W.audio_devices
+fsd = FakeSD(); W.sd = fsd; seen = [((7,), (7, 9))]; W.audio_devices = lambda: seen[0]
+r = W.Recorder(); names, default = r.microphones()
+check("microphones: listed for the menu, without the outputs", names == ["Built-in", "USB mic"] and default == "Built-in" and fsd.resets == 1, (names, default, fsd.resets))
+r.microphones(); check("microphones: nothing changed, so PortAudio is left alone", fsd.resets == 1, fsd.resets)
+seen[0] = ((9,), (7, 9)); r.start()
+check("take: macOS switched microphones, so PortAudio looks again first", fsd.resets == 2 and fsd.opened[-1]["device"] is None and r.device == "Built-in", (fsd.resets, fsd.opened[-1]))
+r.stop(); time.sleep(0.05); r.wanted = "USB mic"; r.start()
+check("take: the microphone picked in the menu is the one opened", fsd.opened[-1]["device"] == 2 and r.device == "USB mic", fsd.opened[-1])
+seen[0] = ((9,), (7,)); r.microphones()
+check("microphones: PortAudio is never restarted under an open microphone", fsd.resets == 2, fsd.resets)
+r.stop(); time.sleep(0.05); fsd.devices.pop(); names, _ = r.microphones()
+check("microphones: it is once that one is closed", fsd.resets == 3 and names == ["Built-in"], (fsd.resets, names))
+r.start(); check("take: the picked microphone is gone, so the one macOS uses", fsd.opened[-1]["device"] is None and r.device == "Built-in", fsd.opened[-1]); r.stop()
+W.audio_devices = lambda: None; r2 = W.Recorder(); r2.microphones(); r2.start(); r2.stop()
+check("sound devices unknown: PortAudio never restarted for it", fsd.resets == 3, fsd.resets)
+W.sd, W.audio_devices = realsd, real_devices
+check("sound devices: unknown off a Mac, without an error", W.audio_devices() is None)
+
+app = W.WhisperApp(cfg); app.hud = Hud(); app.tap = None; app._trigger_held = lambda: True
+looks = []; app._check_main = lambda now: looks.append(now)
+keep_idle = W.WATCHDOG_IDLE_S; W.WATCHDOG_IDLE_S = 0.6; app._wake.clear()
+threading.Thread(target=app._watchdog, daemon=True).start(); time.sleep(0.45)
+check("watchdog: asleep while nothing is going on", len(looks) == 0, len(looks))
+app._wake.set(); time.sleep(0.1)
+check("watchdog: a key press wakes it at once", len(looks) == 1, len(looks))
+app.state = W.RECORDING; app.state_since = app.pressed_at = time.monotonic(); time.sleep(0.55)
+check("watchdog: during a take it looks several times a second", len(looks) >= 4, len(looks))
+app._stopping = True; app._wake.set(); W.WATCHDOG_IDLE_S = keep_idle
+
+app = W.WhisperApp(cfg); app.app = object(); asked = []; restarts = []
+app.ui = type("UI", (), {"on_main": staticmethod(lambda fn: asked.append(fn))}); app._restart = lambda why: restarts.append(why)
+t = time.monotonic(); app._pong_at = t - 10; app._check_main(t); app._check_main(t + 5)
+check("main thread: asked to answer, once", len(asked) == 1 and app._ping_at == t, len(asked))
+asked[0](); check("main thread: its answer is noted", app._ping_at is None and app._pong_at >= t)
+app._pong_at = t - 10; app._check_main(t); app.state = W.RECORDING; app._check_main(t + 31)
+check("main thread silent for 31 s during a take: no restart", restarts == [], restarts)
+app.state = W.IDLE; app._check_main(t + 31)
+check("main thread silent for 31 s with nothing going on: restart", len(restarts) == 1, restarts)
+
+app = W.WhisperApp(cfg); f = Fixer(); app.cleaner = f; stops = []
+class Eng:
+    class whisper: stop_server = staticmethod(lambda: stops.append("server"))
+    def stop(self): stops.append("engines")
+app.engines = Eng(); app._cleanup(); app._cleanup()
+check("the end: helpers stopped, once, however often it is asked", f.stopped == 1 and stops == ["server", "engines"] and app._stopping, (f.stopped, stops))
+app = W.WhisperApp(cfg); app.engines = Eng(); stops.clear(); app.jobs.put(None); app._cleanup()
+check("the end: the speech model is not pulled from under a take being read", stops == ["server"], stops)
+
 print("\nALL PASS" if ok else "\nSOME FAILED")

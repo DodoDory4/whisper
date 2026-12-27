@@ -37,6 +37,7 @@ RADIUS = 15.0
 BARS = 9
 CAPSULE_H = 30.0  # screens without a notch
 CAPSULE_GAP = 14.0
+CAPSULE_WIDER = 164.0
 
 RED = (1.0, 0.271, 0.227)
 AMBER = (1.0, 0.624, 0.039)
@@ -221,9 +222,9 @@ def draw_island(bounds, s: dict) -> None:
     here, so the same function draws the real thing and the pictures the tests look at."""
     width = bounds.size.width
     capsule = s.get("capsule", False)
-    gap = CAPSULE_GAP if capsule else s["notch_w"]
-    h = CAPSULE_H if capsule else s["notch_h"]
     opened, row2 = s.get("open", 1.0), s.get("row2", 0.0)
+    gap = CAPSULE_GAP + CAPSULE_WIDER * row2 if capsule else s["notch_w"]  # wider while it speaks
+    h = CAPSULE_H if capsule else s["notch_h"]
     mode = s.get("mode")
     cx = width / 2
     half = gap / 2 + WING * opened
@@ -550,7 +551,7 @@ class Island:
             self._geometry = {"capsule": False, "notch_w": nw, "notch_h": nh}
         else:
             area = screen.visibleFrame()
-            width, height = CAPSULE_GAP + 2 * WING + 2, CAPSULE_H + ROW2 + 2
+            width, height = CAPSULE_GAP + CAPSULE_WIDER + 2 * WING + 2, CAPSULE_H + ROW2 + 2
             origin = (area.origin.x + (area.size.width - width) / 2, area.origin.y + area.size.height - 6 - height)
             self._geometry = {"capsule": True}
 
@@ -631,6 +632,7 @@ class _MenuView(NSView):
         self.hover = False
         self.setNeedsDisplay_(True)
 
+    @objc.python_method
     def lit(self) -> bool:
         if not self.lights:
             return False
@@ -758,7 +760,7 @@ class MenuBar:
         self._view(62, lambda v, b, lit: self._draw_header(b, src.hint(), ok))
 
         names, chosen, in_use = src.microphones()
-        rows = [("", f"System default ({in_use})" if in_use else "System default")] + [(n, n) for n in names]
+        rows = [("", "System default", in_use)] + [(n, n, "") for n in names]
         self._view(18 + 28 * len(rows) + 52,
                    lambda v, b, lit: self._draw_controls(b, rows, chosen, src.languages, src.language),
                    lambda v, x, y: self._click_controls(v, x, y, rows))
@@ -821,15 +823,17 @@ class MenuBar:
     def _draw_controls(self, b, rows, chosen, languages, language) -> None:
         h = 28 * len(rows) + 8
         _round_rect(12, 4, MENU_W - 24, h + 48, 13, _white(0.065))
-        for i, (name, title) in enumerate(rows):
+        for i, (name, title, note) in enumerate(rows):
             y = 8 + i * 28
             picked = name == chosen
             if picked:
                 _draw_symbol("checkmark", 11, _white(0.96), 28, y + 14, 1.0, "bold")
-            elif i == 0:
-                pass
-            _text(title, 13, _white(0.96 if picked else 0.74), "medium" if picked else "regular", truncate=True).drawInRect_(
-                NSMakeRect(44, y + 5, MENU_W - 24 - 44 - 34, 18))
+            label = _text(title, 13, _white(0.96 if picked else 0.74), "medium" if picked else "regular", truncate=True)
+            room = MENU_W - 24 - 44 - 34
+            label.drawInRect_(NSMakeRect(44, y + 5, room, 18))
+            used = label.size().width + 7
+            if note and room - used > 40:  # which microphone that is right now
+                _text(note, 12, _white(0.42), truncate=True).drawInRect_(NSMakeRect(44 + used, y + 6, room - used, 17))
             if i == 0:
                 _draw_symbol("mic.fill", 12, _white(0.5), MENU_W - 34, y + 14)
         y = 8 + len(rows) * 28 + 4
@@ -861,7 +865,7 @@ class MenuBar:
 
     def _click_controls(self, view, x, y, rows) -> bool:
         src = self.source
-        for i, (name, _title) in enumerate(rows):
+        for i, (name, _title, _note) in enumerate(rows):
             if 8 + i * 28 <= y < 8 + (i + 1) * 28:
                 src.set_microphone(name)
                 return True
@@ -954,6 +958,7 @@ class MenuBar:
 class _DictionaryEditor(AppKit.NSObject):
     """A small window: the names and words Whisper should spell right, one per line."""
 
+    @objc.python_method
     def open(self, words, on_save) -> None:
         self.on_save = on_save
         if getattr(self, "window", None) is None:
@@ -1030,9 +1035,14 @@ class _Backdrop(NSView):
         AppKit.NSRectFill(self.bounds())
 
 
+class _Holder(NSView):
+    def isFlipped(self):
+        return True
+
+
 def island_picture(state: dict, path: str) -> None:
     capsule = state.get("capsule", False)
-    width = (CAPSULE_GAP if capsule else state["notch_w"]) + 2 * (WING + FILLET) + 60
+    width = (CAPSULE_GAP + CAPSULE_WIDER if capsule else state["notch_w"]) + 2 * (WING + FILLET) + 60
     height = (CAPSULE_H if capsule else state["notch_h"]) + ROW2 + 24
     back = _Backdrop.alloc().initWithFrame_(NSMakeRect(0, 0, width, height))
     back.colour = NSColor.colorWithSRGBRed_green_blue_alpha_(0.20, 0.30, 0.66, 1.0)
@@ -1053,7 +1063,9 @@ def menu_picture(menu_bar: "MenuBar", path: str, lit_row: int | None = 0) -> Non
         if view.lights:
             view.hover = recent == lit_row
             recent += 1
-        view.setFrameOrigin_((0, y))
+        # a menu item's view keeps its own origin, so each row gets a holder at the right height
+        holder = _Holder.alloc().initWithFrame_(NSMakeRect(0, y, MENU_W, view.frame().size.height))
+        holder.addSubview_(view)
+        back.addSubview_(holder)
         y += view.frame().size.height
-        back.addSubview_(view)
     picture(back, path)
