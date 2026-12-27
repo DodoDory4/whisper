@@ -53,9 +53,25 @@ def ensure_app():
     app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
     try:  # Whisper's own windows and menu are dark, whatever the system is set to
         app.setAppearance_(AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua))
+        if app.mainMenu() is None:
+            app.setMainMenu_(_edit_menu())
     except Exception:  # noqa: BLE001
         pass
     return app
+
+
+def _edit_menu():
+    """Cut, copy, paste and undo work in Whisper's own window (the dictionary) only when the app
+    has an Edit menu; it is never shown, the app has no menu bar of its own."""
+    main = AppKit.NSMenu.alloc().init()
+    holder = AppKit.NSMenuItem.alloc().init()
+    main.addItem_(holder)
+    edit = AppKit.NSMenu.alloc().initWithTitle_("Edit")
+    for title, action, key in (("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+                               ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a"), ("Close", "performClose:", "w")):
+        edit.addItemWithTitle_action_keyEquivalent_(title, action, key)
+    holder.setSubmenu_(edit)
+    return main
 
 
 def on_main(fn, *args) -> None:
@@ -374,7 +390,7 @@ class _IslandView(NSView):
         if self.state:
             draw_island(self.bounds(), self.state)
 
-    def mouseDown_(self, event):
+    def mouseUp_(self, event):  # (on release: a menu opened on the press would close again with it)
         if self.on_click is not None:
             self.on_click()
 
@@ -407,14 +423,16 @@ class Island:
         self._panel_at = 0.0
         self._geometry: dict = {}
         self._shape = None
+        self._complained = False
         self._ticked = 0.0
 
     # -- any thread --------------------------------------------------------- #
 
     def set(self, mode: str | None) -> None:
         with self._lock:
-            if mode is not None:
-                self._flash = None  # something new is going on: a message still waiting is dropped
+            said = self._flash is not None and bool(self._flash[2].get("text"))
+            if mode in ("starting", "listening") or (mode is not None and not said):
+                self._flash = None  # a new take drops what was still showing; a message in words outlasts "working"
             if mode == self._want and mode is None:
                 return
             self._want = mode
@@ -433,13 +451,12 @@ class Island:
 
     def _wanted(self) -> tuple[str | None, dict]:
         with self._lock:
-            if self._want is not None:
-                return self._want, {}
-            if self._flash is not None:
-                mode, until, info = self._flash
-                if time.monotonic() < until:
-                    return mode, info
+            if self._flash is not None and time.monotonic() >= self._flash[1]:
                 self._flash = None
+            if self._want in ("starting", "listening") or (self._want is not None and self._flash is None):
+                return self._want, {}
+            if self._flash is not None:  # (also while the next take is being worked on)
+                return self._flash[0], self._flash[2]
             return None, {}
 
     def _sync(self) -> None:
@@ -454,6 +471,15 @@ class Island:
             self._tick()
 
     def _tick(self) -> None:
+        try:
+            self._step()
+        except Exception as exc:  # noqa: BLE001 - never 60 errors a second: put the island away instead
+            if not self._complained:
+                self._complained = True
+                print(f"[whisper] island error: {exc!r}", flush=True)
+            self._hide()
+
+    def _step(self) -> None:
         now = time.monotonic()
         dt = min(0.1, max(0.0, now - self._ticked))
         self._ticked = now
@@ -482,6 +508,8 @@ class Island:
                 self._hide()
                 return
             self._make_panel()
+            if self.panel is None:  # no screen right now (lid closed, display gone): try at the next tick
+                return
 
         ease = min(1.0, dt * 16)
         self._open += ((1.0 if mode is not None else 0.0) - self._open) * ease
@@ -659,10 +687,15 @@ class _MenuDelegate(AppKit.NSObject):
         if self is None:
             return None
         self.callback = callback
+        self.closed = None
         return self
 
     def menuNeedsUpdate_(self, menu):
         self.callback()
+
+    def menuDidClose_(self, menu):
+        if self.closed is not None:
+            self.closed()
 
 
 def _ago(seconds: float) -> str:
@@ -709,6 +742,8 @@ class MenuBar:
         except Exception:  # noqa: BLE001
             pass
         self._delegate = _MenuDelegate.alloc().initWithCallback_(self._rebuild)
+        self._delegate.closed = self._closed
+        self._reopen = False
         self.menu.setDelegate_(self._delegate)
         self.item.setMenu_(self.menu)
         self._targets: list = []  # keeps the menu items' targets alive
@@ -892,8 +927,13 @@ class MenuBar:
         if x < MENU_W - 110:
             return False
         self._all = not self._all
-        on_main(self.open)  # the menu closes and opens again with the longer (or shorter) list
+        self._reopen = True  # the menu closes, and opens again with the longer (or shorter) list
         return True
+
+    def _closed(self) -> None:
+        if self._reopen:
+            self._reopen = False
+            on_main(self.open)  # after this event: the old menu is gone by then
 
     @staticmethod
     def _text_box(text, width):
@@ -987,12 +1027,14 @@ class _DictionaryEditor(AppKit.NSObject):
             content.addSubview_(scroll)
             save = AppKit.NSButton.buttonWithTitle_target_action_("Save", self, "save:")
             save.setFrame_(NSMakeRect(250, 16, 90, 32))
-            save.setKeyEquivalent_("\r")
+            save.setKeyEquivalent_("s")  # Cmd+S; Return stays a new line in the list
+            save.setKeyEquivalentModifierMask_(AppKit.NSEventModifierFlagCommand)
             content.addSubview_(save)
             cancel = AppKit.NSButton.buttonWithTitle_target_action_("Cancel", self, "cancel:")
             cancel.setFrame_(NSMakeRect(156, 16, 90, 32))
             cancel.setKeyEquivalent_("\x1b")
             content.addSubview_(cancel)
+            window.setDelegate_(self)
             self.window, self.text = window, text
         self.text.setString_("\n".join(words))
         self.window.center()
@@ -1006,11 +1048,19 @@ class _DictionaryEditor(AppKit.NSObject):
             if word and word.lower() not in seen:
                 seen.add(word.lower())
                 words.append(word)
-        self.window.orderOut_(None)
+        self._close()
         self.on_save(words)
 
     def cancel_(self, sender):
+        self._close()
+
+    def windowWillClose_(self, notification):
+        AppKit.NSApp.hide_(None)
+
+    @objc.python_method
+    def _close(self) -> None:
         self.window.orderOut_(None)
+        AppKit.NSApp.hide_(None)  # hand the keyboard back to the app that was in front: the next dictation goes there
 
 
 # --------------------------------------------------------------------------- #

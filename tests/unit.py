@@ -322,6 +322,8 @@ class FakeRec:
     def __init__(self, live_after=None, open_takes=0.0):
         self.live = threading.Event(); self.live_after = live_after; self.open_takes = open_takes; self.rate = 48000
         self.on_chunk = None; self.stale = False; self.stopped = 0; self.started = 0; self.level = 0.0; self.wedged = False; self.device = "fake"
+        self.glitches = 0
+    def voiced(self, within): return False
     def ready(self, gone=None): return True
     def start(self):
         self.started += 1; self.live.clear(); time.sleep(self.open_takes)
@@ -689,13 +691,13 @@ saved = np.load(files[0]).astype(np.float32) / 32767.0
 check("pending: it is the same sound", saved.size == spoken.size and float(np.max(np.abs(saved - spoken))) < 1e-3)
 app2 = W.WhisperApp(cfg); app2.hud = Hud(); app2.cleaner = None; app2.engines = engines(hello)   # "the next start"
 left = app2.pending.leftovers()
-check("after a crash: the next start finds the take", len(left) == 1 and left[0][2] == "auto" and left[0][1].size == spoken.size, [(str(l[0].name), l[2]) for l in left])
+check("after a crash: the next start finds the take", len(left) == 1 and left[0].stem.endswith("-auto"), [l.name for l in left])
 typed.clear(); logs.clear(); before = len(app2.history.items()); app2._recover(left)
 check("after a crash: it lands in the history, is not typed, and the island says so",
       len(app2.history.items()) == before + 1 and app2.history.items()[0]["text"] == "Hello there." and typed == []
       and ("flash", "note") in app2.hud.events and "Recovered 1 dictation" in app2.hud.info["text"] and not list((store.DATA_DIR / "pending").glob("*")), (typed, app2.hud.events, logs))
-p1 = app2.pending.save(spoken, "nl"); l1 = app2.pending.leftovers(); l2 = app2.pending.leftovers()
-check("a take that was tried once already is not tried a third time", len(l1) == 1 and l1[0][2] == "nl" and l2 == [] and not list((store.DATA_DIR / "pending").glob("*")), (l1, l2))
+p1 = app2.pending.save(spoken, "nl"); l1 = app2.pending.leftovers(); t1 = app2.pending.load(l1[0]); l2 = app2.pending.leftovers()
+check("a take that was being tried when Whisper died is not tried again", len(l1) == 1 and t1[2] == "nl" and t1[1].size == spoken.size and l2 == [] and not list((store.DATA_DIR / "pending").glob("*")), (l1, l2))
 app.pending.done(job[5])
 
 # settings chosen in the menu bar
@@ -761,7 +763,7 @@ app.menu = object(); app.recorder.device = "Built-in"; app._dead_mic(2.0)
 check("dead microphone: the island names it and offers the menu", app.hud.info == {"text": "No sound from Built-in", "action": "Switch"}, app.hud.info)
 realQ, real_can = W.Quartz, W.can_type
 W.Quartz = type("Q", (), {"CGEventTapIsEnabled": staticmethod(lambda tap: tap == "on")}); W.can_type = lambda: True
-app.tap = "on"; app.commit = "abc1234"; app._dead_takes = 0
+app.tap = "on"; app.commit = "abc1234"; app._dead_takes = 0; app.engines.parakeet = object()
 check("health: all is well", app.health() == (True, f"Version {W.VERSION} · abc1234 · all checks passed"), app.health())
 app._dead_takes = 2; h1 = app.health(); app._dead_takes = 0; app.tap = "off"; h2 = app.health(); app.tap = "on"
 W.can_type = lambda: False; h3 = app.health(); app._loading = True; h4 = app.health(); app._loading = False
@@ -825,5 +827,190 @@ app.engines = Eng(); app._cleanup(); app._cleanup()
 check("the end: helpers stopped, once, however often it is asked", f.stopped == 1 and stops == ["server", "engines"] and app._stopping, (f.stopped, stops))
 app = W.WhisperApp(cfg); app.engines = Eng(); stops.clear(); app.jobs.put(None); app._cleanup()
 check("the end: the speech model is not pulled from under a take being read", stops == ["server"], stops)
+
+# 18. sound: down to 16 kHz without folding, the last word, dropped sound, a microphone that goes away
+def tone(f, sr, s=1.0): return np.sin(2 * np.pi * f * np.arange(int(s * sr)) / sr).astype(np.float32)
+def db(x): x = x[x.size // 8: -x.size // 8]; return 20 * np.log10(float(np.sqrt(np.mean(x ** 2))) * np.sqrt(2) + 1e-12)
+for src in (48000, 44100, 24000):
+    keep_db, fold_db = db(W.resample(tone(3000, src), src)), db(W.resample(tone(10000, src), src))
+    check(f"{src} Hz to 16 kHz: speech kept, what would fold back over it removed", abs(keep_db) < 0.5 and fold_db < -55, (round(keep_db, 2), round(fold_db, 1)))
+    x = rng.normal(0, 0.1, src * 2 + 123).astype(np.float32); one = W.resample(x, src)
+    d = W.Downsampler(src); r2 = np.random.default_rng(5); i = 0; parts = []
+    while i < x.size:
+        n = int(r2.integers(1, 2000)); parts.append(d.push(x[i:i + n])); i += n
+    parts.append(d.push(x[:0], last=True)); many = np.concatenate(parts)
+    check(f"{src} Hz: block by block gives what one go gives, and the right length", many.size == one.size == int(round(x.size * 16000 / src)) and float(np.max(np.abs(many - one))) < 1e-5, (many.size, one.size))
+imp = np.zeros(48000, np.float32); imp[24000] = 1.0
+check("48 kHz to 16 kHz: nothing shifts in time", int(np.argmax(np.abs(W.resample(imp, 48000)))) == 8000)
+check("16 kHz stays as it is; a slower microphone is stretched", np.array_equal(W.resample(a, 16000), a) and abs(W.resample(tone(300, 8000), 8000).size - 16000) <= 1)
+
+class Feed:
+    """Stand-in microphone at 48 kHz: voice until `voice_for` s from its start, then room noise."""
+    def __init__(self, rec, voice_for, flag=None):
+        self.rec, self.voice_for, self.flag, self.running, self.t0 = rec, voice_for, flag, True, time.monotonic()
+        rec.rate, rec.active, rec.stream = 48000, True, self
+        threading.Thread(target=self.run, daemon=True).start()
+    def run(self):
+        n = 0
+        while self.running:
+            speaking = time.monotonic() - self.t0 < self.voice_for
+            t = (n + np.arange(480)) / 48000; n += 480
+            block = (0.08 * np.sin(2 * np.pi * 200 * t) if speaking else 0.001 * np.sin(2 * np.pi * 50 * t)).astype(np.float32)
+            self.rec._callback(block.reshape(-1, 1), 480, None, self.flag); time.sleep(0.01)
+    def stop(self): self.running = False
+    def close(self): pass
+def end_take(voice_for, flag=None):
+    app = W.WhisperApp(W.merge(cfg, {"hotkey": {"min_seconds": 0.3}})); app.hud = Hud(); app.cleaner = None
+    got = []; app.recorder.on_chunk = lambda pcm: got.append(pcm.size)
+    Feed(app.recorder, voice_for, flag); app.state = W.RECORDING; app.pressed_at = time.monotonic()
+    time.sleep(0.5); logs.clear(); t0 = time.monotonic(); app._end(t0); dt = time.monotonic() - t0
+    job = app.jobs.get_nowait()
+    return app, dt, job, got
+app, dt, job, got = end_take(0.25)
+check("end of a take: the voice had stopped, so no waiting", dt < 0.12, round(dt, 3))
+check("recorder: 48 kHz in, 16 kHz out, to the take and to the background chunks alike", abs(job[1].size - 0.5 * 16000) < 800 and sum(got) > 0 and abs(sum(got) - job[1].size) < 400 and max(got) <= 161, (job[1].size, sum(got), max(got)))
+app, dt, job, got = end_take(0.62)
+check("end of a take: let go in the middle of a word, so it listens until the voice stops", 0.15 < dt < 0.29 and job[1].size > 0.62 * 16000, (round(dt, 3), job[1].size))
+app, dt, job, got = end_take(9.0)
+check("end of a take: a voice that goes on is not waited for longer than the limit", W.TAIL_MAX_S <= dt < W.TAIL_MAX_S + 0.12, round(dt, 3))
+app, dt, job, got = end_take(0.25, flag="input overflow")
+check("recorder: sound the audio system dropped is counted", job[6]["glitches"] >= 40 and job[6]["lost"] is False, job[6])
+app.engines = engines(hello); logs.clear(); typed.clear(); W.paste_text = lambda t, c: typed.append(t); W.can_type = lambda: True
+app._process(spoken, 48000, None, "auto", job[6]); row = app.stats.rows()[-1]
+check("dropped sound is in the log line and in the numbers", any("dropped sound" in l for l in logs) and row["glitches"] == job[6]["glitches"] and row["lost"] is False, (logs, row))
+app = W.WhisperApp(cfg); app.hud = Hud(); app.cleaner = None; app.tap = None; app._trigger_held = lambda: True; app.menu = object()
+feed = Feed(app.recorder, 9.0); app.state = W.RECORDING; app.state_since = app.pressed_at = time.monotonic(); app.thread.start(); app.processor.start()
+app.engines = engines(hello); threading.Thread(target=app._watchdog, daemon=True).start(); time.sleep(0.5); logs.clear(); typed.clear()
+feed.running = False; t0 = time.monotonic()   # the microphone goes away in the middle of the take
+while app.state == W.RECORDING and time.monotonic() - t0 < 4: time.sleep(0.02)
+dt = time.monotonic() - t0; time.sleep(0.6)
+check("microphone gone in the middle of a take: the take is finished with what was heard, and it is said", W.MIC_LOST_S <= dt < W.MIC_LOST_S + 0.5 and any("stopped in the middle" in l for l in logs)
+      and app.recorder.stale and ("flash", "missed") in app.hud.events and "microphone stopped" in app.hud.info.get("text", "").lower() and app.hud.info.get("action") == "Switch"
+      and app.stats.rows()[-1].get("lost") is True, (round(dt, 2), logs, app.hud.events, typed))
+app._stopping = True; app._wake.set()
+
+# 19. what the code review found
+store.DATA_DIR = Path(tempfile.mkdtemp()); pend = store.DATA_DIR / "pending"
+def fresh_app(**kw):
+    app = W.WhisperApp(W.merge(cfg, kw)); app.hud = Hud(); app.cleaner = None; return app
+# one bad leftover costs only itself
+app = fresh_app()
+for i in range(4): app.pending.save(spoken, "en"); time.sleep(0.003)
+l1 = app.pending.leftovers(); app.pending.load(l1[0])           # ... and Whisper dies on the first one
+l2 = fresh_app().pending.leftovers()
+check("leftovers: a take that kills Whisper costs only itself", len(l1) == 4 and len(l2) == 3 and l2 == l1[1:] and len(list(pend.glob("*"))) == 3, (len(l1), len(l2)))
+# no engine works: an error, the sound is kept, and it is said
+class Broken:
+    def transcribe_timed(self, audio): raise RuntimeError("metal error")
+e = W.Engines(cfg); e.parakeet = Broken(); e.scribe = None; e.whisper = type("NoW", (), {"available": lambda self: False})()
+try: e.listen(spoken, "auto"); raised = False
+except RuntimeError as exc: raised = "no speech engine worked" in str(exc)
+check("no engine worked: that is an error, not 'nothing was said'", raised)
+for f in pend.glob("*"): f.unlink()
+app = fresh_app(); app.engines = e; kept = app.pending.save(spoken, "en"); logs.clear()
+app.jobs.put(("take", spoken, 48000, None, "auto", kept, {})); app.processor.start(); time.sleep(0.5)
+check("no engine worked: error sound, a word on the island, and the recording stays for the next start", kept.exists() and any("Basso" in l for l in logs)
+      and "recording is kept" in app.hud.info.get("text", "") and not any("nothing transcribed" in l for l in logs), (logs, app.hud.info))
+app2 = fresh_app(); app2.engines = e; logs.clear(); app2._recover(app2.pending.leftovers())
+check("recovery: no engine works then either, so the take waits for another start", len(app2.pending.leftovers()) == 1 and any("it is kept" in l for l in logs), logs)
+app3 = fresh_app(); app3.engines = engines(hello); app3.history.enabled = False; app3._recover(app3.pending.leftovers())
+check("recovery with the history switched off: still kept, and only then called recovered", [i["text"] for i in app3.history.items()] == ["Hello there."]
+      and "Recovered 1 dictation" in app3.hud.info.get("text", "") and not list(pend.glob("*")), (app3.history.items(), app3.hud.info))
+app = fresh_app(); app.engines = engines([("", []), ("", []), ("", [])]); kept = app.pending.save(spoken, "en")
+check("speech that no engine could read: the sound is kept", app._process(spoken, 48000, None, "auto") is False)
+app.pending.done(kept)
+# stopping in the middle of a take
+class MidRec(FakeRec):
+    stream = object()
+    def stop(self, wait=True): self.stopped += 1; self.stream = None; return spoken
+    def free(self): return self.stream is None
+for how in ("cleanup", "restart"):
+    app = fresh_app(); app.recorder = MidRec(); app.state = W.RECORDING; app.engines = Eng(); app.engines.language = "nl"; app._force_exit = lambda d, c: None; logs.clear()
+    app._cleanup() if how == "cleanup" else app._restart("test")
+    files = list(pend.glob("*.npy"))
+    check(f"{how} in the middle of a take: what was said is kept for the next start", len(files) == 1 and files[0].stem.endswith("-nl") and app.recorder.stopped == 1 and any("kept for the next start" in l for l in logs), (files, logs))
+    for f in files: f.unlink()
+# a microphone that never opens
+app = fresh_app(); app.tap = None; restarts = []; app._restart = lambda why: restarts.append(why)
+app._starting = True; app._starting_since = time.monotonic() - W.MIC_OPEN_MAX_S - 1
+threading.Thread(target=app._watchdog, daemon=True).start(); time.sleep(0.4); app._stopping = True; app._wake.set()
+check("a microphone that never opens: Whisper starts afresh", any("did not open" in r for r in restarts), restarts)
+realsd2 = W.sd; fsd = FakeSD(); W.sd = fsd; W.audio_devices = lambda: ((7,), (7, 9))
+r = W.Recorder(); first = r.microphones(); fsd.devices.pop()
+r.lock.acquire(); t0 = time.monotonic(); held = r.microphones(); dt = time.monotonic() - t0; r.lock.release()
+check("menu: never waits for a microphone that is opening", held == first and dt < 0.4 and r.microphones()[0] == ["Built-in"], (held, round(dt, 2)))
+W.sd, W.audio_devices = realsd2, real_devices
+# half a character from the cloud
+app = fresh_app(); app.engines = engines(hello); bad = "Half an emoji \ud83d here."
+app.history.add(bad); app.history.add("And a normal one after it.")
+check("half a character: taken out, and it never blocks the dictations after it", [i["text"] for i in app.history.items()][:2] == ["And a normal one after it.", "Half an emoji  here."]
+      and "Half an emoji" in (store.DATA_DIR / "history.json").read_text())
+class Emoji:
+    def fix(self, text, language=None): return "Hello there \ud83d."
+typed.clear(); app.cleaner = Emoji(); app.cfg["cleanup"]["skip_short_takes"] = False; app._process(spoken, 48000, None, "en")
+check("half a character from the fixer: what is typed is whole", typed == ["Hello there ."], typed)
+app.history.add = lambda *a, **k: 1 / 0; typed.clear(); app.cleaner = None; app.engines = engines(hello); app._process(spoken, 48000, None, "en")
+check("a history that fails never stands between a take and its typing", typed == ["Hello there."], typed)
+# a fix that only got the scraps of the time
+app = fresh_app(); app.cleaner = Slow(1.0); out = app._fix("hello world this is a test", "en", limit=0.4)
+check("fix squeezed by the Dutch redo: typed as heard, and the fixer is not sent to rest", out == "hello world this is a test" and app._fix_misses == 0 and app._fix_off_until == 0.0, (app._fix_misses, app._fix_off_until))
+time.sleep(0.8)
+# old logs and notes; clearing; clips follow the history switch
+old_log = Path(tempfile.mkdtemp()) / "whisper.log"
+old_lines = [
+    "12-25 10:00:01 [whisper] 1.17s (stt 0.74 + fix 0.33)  This is what I said yesterday.",
+    "[whisper] 0.90s (stt 0.50 + fix 0.40) [3 chunks] [some speech may be missing]  Older line without a time stamp.",
+    "12-25 10:00:01 [whisper] heard: this is what i said yesterday",
+    "12-25 10:00:02 [whisper] parakeet: dit is een nederlandse zin",
+    "12-25 10:00:03 [whisper] cleanup rejected: 'Something else entirely'",
+    "12-25 10:00:03 [whisper] groq rejected: 'Another thing'",
+    "12-25 10:00:04 [whisper] ignored noise ('Thank you.')",
+    "12-25 10:00:05 [whisper] 0.50s (stt 0.50 + fix 0.00)  ok",
+]
+safe_lines = [
+    "12-27 10:00:01 [whisper] 1.02s (stt 0.61 + fix 0.30)  18 words",
+    "12-25 10:00:00 [whisper] parakeet: ggml-parakeet-tdt-0.6b-v3-q8_0.bin loaded on GPU in 0.31s",
+    "12-25 10:00:00 [whisper] parakeet: word-time check failed (x); the skipped-speech check is off",
+    "12-25 10:00:00 [whisper] ready — hold Right Option and talk",
+    "ggml_metal_device_init: GPU name:   Apple M4",
+    "12-25 10:00:09 [whisper] cleanup rejected (12 words in, 3 out)",
+]
+before = "\n".join(old_lines + safe_lines) + "\n"; old_log.write_text(before)
+n = W.scrub_log(old_log); after = old_log.read_text(); again = W.scrub_log(old_log)
+check("old log: what was dictated is gone, line for line, and the file keeps its size", n == len(old_lines) and len(after.encode()) == len(before.encode())
+      and not any(w in after for w in ("yesterday", "Older line", "nederlandse", "Something else", "Another thing", "Thank you", "  ok"))
+      and "(stt 0.74 + fix 0.33)  6 words" in after and "[3 chunks] [some speech may be missing]  6 words" in after and again == 0
+      and "ignored noise (2 words     )" in after, (n, again, after))
+check("old log: every line that held no dictation is untouched", all(l in after.splitlines() for l in safe_lines))
+real_clips = W.CLIPS_DIR; W.CLIPS_DIR = Path(tempfile.mkdtemp())
+(W.CLIPS_DIR / "20261225-100000.json").write_text('{"text": "what I said", "language": "en"}'); (W.CLIPS_DIR / "20261225-100000-raw.wav").write_bytes(b"x")
+real_home = Path.home; Path.home = staticmethod(lambda: old_log.parent.parent); W.save_state(scrubbed=False); logs.clear(); W.scrub_old_text()
+note = __import__("json").loads((W.CLIPS_DIR / "20261225-100000.json").read_text())
+check("old notes beside recordings: the text becomes a word count; done once", note == {"language": "en", "words": 3} and W.load_state()["scrubbed"] is True and any("1 notes" in l for l in logs), (note, logs))
+Path.home = real_home
+app = fresh_app(); app.history.add("Something to forget."); app.clear_history()
+check("clear recent dictations: the texts and the recordings beside them are gone", app.history.items() == [] and list(W.CLIPS_DIR.iterdir()) == [])
+clips = []; real_keep = W.keep_clip; W.keep_clip = lambda *a, **k: clips.append(1)
+app = fresh_app(); app.engines = engines(hello); app._process(spoken, 48000, None, "en"); time.sleep(0.1); n1 = len(clips)
+app.history.enabled = False; app.engines = engines(hello); app._process(spoken, 48000, None, "en"); time.sleep(0.1)
+check("history switched off: no recording is kept either", n1 == 1 and len(clips) == 1, (n1, len(clips)))
+W.keep_clip = real_keep; W.CLIPS_DIR = real_clips
+W.LOG_TO_FILE = True; buf = io.StringIO(); app = fresh_app(output={"paste": False}); app.engines = engines(hello)
+with contextlib.redirect_stdout(buf): app._process(spoken, 48000, None, "en")
+check("typing switched off while the output is the log file: the text is not printed there", buf.getvalue() == "", buf.getvalue()); W.LOG_TO_FILE = False
+# health and the fixer's start
+realQ, real_can = W.Quartz, W.can_type
+W.Quartz = type("Q", (), {"CGEventTapIsEnabled": staticmethod(lambda tap: True)}); W.can_type = lambda: True
+app = fresh_app(); app.tap = "on"; app.engines.parakeet = None; app.engines.scribe = None; app.engines.whisper = type("NoW", (), {"available": lambda self: False, "stop_server": lambda self: None})()
+check("health: no speech engine is not 'all checks passed'", app.health()[0] is False and "speech engine" in app.health()[1], app.health())
+W.Quartz, W.can_type = realQ, real_can
+loads = []
+def slow_init(): loads.append(1); time.sleep(0.3); return Fixer()
+app = fresh_app(); app._init_cleaner = slow_init
+for _ in range(3): app.set_switch("fix", True)          # clicked on, and on again, while it is still loading
+time.sleep(0.8)
+check("grammar fixer: loaded once, however often the switch is clicked meanwhile", loads == [1] and app.cleaner is not None, loads)
+app = fresh_app(); lf = Fixer(); app._local_fixer = lf; app.engines = Eng(); app._cleanup()
+check("the end while the fixer is still loading: its server is stopped too", lf.stopped == 1, lf.stopped)
 
 print("\nALL PASS" if ok else "\nSOME FAILED")

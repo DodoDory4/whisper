@@ -158,10 +158,18 @@ def scenario():
         app.menu = app.menu; app.recorder.device = "Test Microphone"; app._dead_mic(2.0); time.sleep(0.6)
         st = on_main(lambda: (app.hud._mode, round(app.hud._row2, 1), bool(app.hud.panel.ignoresMouseEvents())))
         check("island: dead microphone message is open and clickable", st == ("missed", 1.0, False), st)
-        on_main(lambda: app.hud.view.mouseDown_(None)); time.sleep(0.2)
+        on_main(lambda: app.hud.view.mouseUp_(None)); time.sleep(0.2)
         check("island: a click on it opens the menu", opened == [1], opened)
-        time.sleep(4.2)
+        app.hud.set("working"); time.sleep(0.2)   # the next take is being worked on: the message must stay
+        check("island: a message in words outlasts 'working'", app.hud._mode == "missed", app.hud._mode)
+        app.hud.set("listening"); time.sleep(0.2)
+        check("island: a new take replaces it", app.hud._mode == "listening", app.hud._mode)
+        app.hud.set(None); time.sleep(0.6)
         check("island: gone again after the message", on_main(lambda: app.hud.panel is None) is True)
+        screens = hud.Island._screen; hud.Island._screen = lambda self: None   # lid closed: no screen at all
+        app.hud.set("working"); time.sleep(0.3); app.hud.set(None); time.sleep(0.2)
+        hud.Island._screen = screens
+        check("island: no screen is no error", not app.hud._complained and on_main(lambda: app.hud.panel is None) is True)
         # the menu, built from the real app
         app.history.add("Can you send me the invoice before Friday? I'd like to check the numbers first.", app="Mail", language="en")
         n = on_main(lambda: (app.menu._rebuild(), app.menu.menu.numberOfItems())[1])

@@ -178,20 +178,33 @@ class Cleaner:
                 except (OSError, ValueError):
                     pass
 
+    def _when_idle(self, limit: float = 30.0) -> None:
+        """Before starting a program: wait until no microphone is open or closing. A program
+        start holds every thread up for a moment; when that hits a microphone that is just
+        stopping, macOS stalls the stop for 5 s."""
+        end = time.monotonic() + limit
+        while self.idle is not None and not self._stopped and time.monotonic() < end and not self.idle():
+            time.sleep(0.05)
+
     def start(self) -> bool:
         binary = shutil.which("llama-server")
         if not binary or not self.model.exists() or self._stopped:
             return False
+        self._when_idle()
         self._stop_leftovers()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
         cmd = [binary, "-m", str(self.model), "--host", "127.0.0.1", "--port", str(self.port),
                "-c", "2048", "-ngl", "99", "-np", "1", "--log-disable"]
+        self._when_idle()
         help_text = subprocess.run([binary, "--help"], capture_output=True, text=True).stdout
         if "ngram-simple" in help_text:
             cmd += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "2",
                     "--spec-ngram-simple-size-m", "6", "--spec-draft-n-max", "6"]
+        self._when_idle()
+        if self._stopped:
+            return False
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if not self._registered:
             self._registered = True

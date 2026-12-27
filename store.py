@@ -35,6 +35,12 @@ def _write_private(path: Path, text: str) -> None:
         raise
 
 
+def clean(text: str) -> str:
+    """Text without half characters (a cloud answer cut in the middle of an emoji has one): they
+    can be neither saved nor typed."""
+    return text.encode("utf-8", "ignore").decode("utf-8")
+
+
 class History:
     """The last `keep` dictations, newest first, at most `days` old."""
 
@@ -61,12 +67,14 @@ class History:
     def _save(self) -> None:
         try:
             _write_private(self.path, json.dumps(self._items, ensure_ascii=False))
-        except OSError:
+        except (OSError, ValueError):
             pass  # a full disk must not cost a dictation: it stays in memory
 
-    def add(self, text: str, app: str = "", language: str = "", when: float | None = None) -> dict | None:
-        text = text.strip()
-        if not text or not self.enabled:
+    def add(self, text: str, app: str = "", language: str = "", when: float | None = None,
+            force: bool = False) -> dict | None:
+        """force: keep it even while the history is switched off (a recovered take has nowhere else to go)."""
+        text = clean(text).strip()
+        if not text or not (self.enabled or force):
             return None
         now = time.time() if when is None else when
         item = {"id": f"{int(now * 1000)}", "at": now, "text": text, "app": app,
@@ -93,7 +101,7 @@ class History:
 
     def update(self, item_id: str, text: str) -> None:
         """A better version of a dictation arrived after it was typed (a slow grammar fix)."""
-        text = text.strip()
+        text = clean(text).strip()
         with self._lock:
             for item in self._load():
                 if item["id"] == item_id and text and item["text"] != text:
@@ -138,32 +146,46 @@ class Pending:
             except OSError:
                 pass
 
-    def leftovers(self) -> list[tuple[Path, object, str]]:
-        """Takes an earlier run did not finish, oldest first: (file, samples, language). A take
-        that was already tried once (and so may be what broke that run) is thrown away."""
-        import numpy as np
-        out = []
+    def leftovers(self) -> list[Path]:
+        """Takes an earlier run did not finish, oldest first. Thrown away here: a take that was
+        being tried when Whisper last died (it may be what killed it), takes over `days` old, and
+        all but the newest `keep`. Call this before the first take of a run is saved."""
         try:
             files = sorted(self.folder.glob("*.npy"))
         except OSError:
-            return out
+            return []
         oldest = time.time() - self.days * 86400
         fresh = [f for f in files if not f.stem.endswith("-retry")]
+        out = []
         for f in files:
             try:
                 if f.stem.endswith("-retry") or f.stat().st_mtime < oldest or f in fresh[: -self.keep]:
                     f.unlink()
-                    continue
-                again = f.with_name(f.stem + "-retry.npy")
-                f.rename(again)
-                samples = np.load(again).astype(np.float32) / 32767.0
-                out.append((again, samples, f.stem.split("-")[-1]))
-            except Exception:  # noqa: BLE001
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
+                else:
+                    out.append(f)
+            except OSError:
+                pass
         return out
+
+    def load(self, path) -> tuple[Path, object, str]:
+        """Mark one leftover as being tried, then read it: (its name now, samples, language).
+        Should Whisper die on it, the next start throws it away; the others are not touched
+        until it is their turn."""
+        import numpy as np
+        path = Path(path)
+        trying = path.with_name(path.stem + "-retry.npy")
+        path.rename(trying)
+        return trying, np.load(trying).astype(np.float32) / 32767.0, path.stem.split("-")[-1]
+
+    def later(self, path) -> None:
+        """Trying it failed without killing Whisper (no speech engine worked just now): keep it
+        for the next start."""
+        path = Path(path)
+        if path.stem.endswith("-retry"):
+            try:
+                path.rename(path.with_name(path.stem[: -len("-retry")] + ".npy"))
+            except OSError:
+                pass
 
 
 class Stats:
