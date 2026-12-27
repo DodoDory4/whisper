@@ -766,14 +766,21 @@ class MenuBar:
 
     def where(self) -> str:
         """Where the microphone sits in the menu bar, in words for the log (main thread). macOS
-        gives an icon that finds no room beside the notch no place at all, and tells nobody."""
+        gives an icon that finds no room beside the notch no place at all, and tells nobody.
+        The first word is the answer: shown, hidden or unseen."""
         try:
             window = self.item.button().window()
-            screen = window.screen() if window is not None else None
-            if screen is None or not window.occlusionState() & AppKit.NSWindowOcclusionStateVisible:
-                return "hidden: macOS found no room for it in the menu bar"
-            frame, whole = window.frame(), screen.frame()
-            return f"shown, {whole.origin.x + whole.size.width - frame.origin.x - frame.size.width:.0f} points from the right edge"
+            if window is None:
+                return "hidden: it has no place in the menu bar"
+            frame, screen = window.frame(), window.screen()
+            seen = bool(window.occlusionState() & AppKit.NSWindowOcclusionStateVisible)
+            facts = f"at x {frame.origin.x:.0f}, {frame.size.width:.0f} wide, " + (
+                f"on a screen {screen.frame().size.width:.0f} wide" if screen is not None else "on no screen")
+            if screen is None:
+                return f"hidden: macOS found no room for it in the menu bar ({facts})"
+            if not seen:
+                return f"unseen right now: no room in the menu bar, or an app in full screen covers the bar ({facts})"
+            return f"shown ({facts})"
         except Exception as exc:  # noqa: BLE001
             return f"somewhere unknown ({type(exc).__name__})"
 

@@ -1892,6 +1892,7 @@ class WhisperApp:
         self.stats = store.Stats()
         self._levels = None  # how loud real dictations are, per kind of microphone (read when first needed)
         self._in_flight: set = set()        # safety copies of the takes being worked on right now
+        self._icon_state = ""               # the menu-bar icon as last seen: shown, hidden or unseen
         self._ending = threading.Lock()     # held from a take's microphone stop to its safety copy
         self.pending = store.Pending()
         self.processor = threading.Thread(target=self._processor, daemon=True)
@@ -1982,8 +1983,7 @@ class WhisperApp:
             threading.Thread(target=scrub_old_text, daemon=True).start()
             # Said as soon as dictating works: the updater takes this line as "the new version starts".
             log(f"ready — hold {self.trigger.replace('_', ' ').title()} and talk")
-            if self.menu is not None:  # macOS hides an icon that finds no room beside the notch, without a word
-                self.ui.on_main(lambda: log(f"menu bar: the microphone icon is {self.menu.where()}"))
+            self._icon_check()
         except BaseException as exc:  # noqa: BLE001 - a start that fails must end the program, not leave half of one
             if self._stopping:
                 return  # Whisper was quit while it was starting: that is no failed start
@@ -2479,6 +2479,22 @@ class WhisperApp:
         if pane:
             open_settings(pane)
 
+    def _icon_check(self) -> None:
+        """Say in the log whether the menu-bar microphone can be seen, whenever that changes: macOS
+        hides an icon that finds no room beside the notch without a word. Asked at the start and
+        after every take (someone is at the Mac then, and no app in full screen is likely)."""
+        ui, menu = getattr(self, "ui", None), self.menu
+        if ui is None or menu is None or not hasattr(menu, "where"):
+            return
+
+        def look() -> None:
+            where = menu.where()
+            if where.split(" ")[0] != self._icon_state:
+                self._icon_state = where.split(" ")[0]
+                log(f"menu bar: the microphone icon is {where}")
+
+        ui.on_main(look)
+
     def _voice_levels(self, kind: str) -> list:
         """How loud the last real dictations were on this kind of microphone (from the numbers kept
         on this Mac, so it is known again after a restart)."""
@@ -2884,6 +2900,7 @@ class WhisperApp:
                 self.hud.flash("done", 1.0, words=words)
         elif not LOG_TO_FILE:  # (--no-paste in a terminal; never into the log file)
             print(text, flush=True)
+        self._icon_check()
         level = speech_level(raw_audio)  # (after the typing: nobody waits for this)
         if words >= 4:  # a real dictation: this is how loud this person speaks into this microphone
             self._voice_levels(numbers["mic"]).append(level)
