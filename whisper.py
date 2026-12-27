@@ -2870,10 +2870,6 @@ def hud_demo() -> int:
 
 def main() -> int:
     global LOG_TO_FILE
-    if not sys.stdout.isatty() and os.environ.get("WHISPER_NO_LOG") is None:
-        log_file = open(Path.home() / "Library" / "Logs" / "whisper.log", "a", buffering=1)
-        sys.stdout = sys.stderr = log_file
-        LOG_TO_FILE = True
     parser = argparse.ArgumentParser(description="instant hold-to-talk dictation")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     parser.add_argument("--doctor", action="store_true")
@@ -2906,6 +2902,11 @@ def main() -> int:
             paste_text(text, cfg)
         return 0
 
+    # Only the app itself writes to the log file: `--file x.wav | less` must never put text there.
+    if not sys.stdout.isatty() and os.environ.get("WHISPER_NO_LOG") is None:
+        log_file = open(Path.home() / "Library" / "Logs" / "whisper.log", "a", buffering=1)
+        sys.stdout = sys.stderr = log_file
+        LOG_TO_FILE = True
     WhisperApp(apply_settings(cfg)).run()
     end_now(0)
     return 0

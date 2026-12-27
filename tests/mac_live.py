@@ -20,6 +20,9 @@ W.play = lambda cfg, snd: note("    <sound", snd.split("/")[-1] + ">")
 W.notify = lambda *a, **k: note("    <notification:", a[0] + ">")
 W.open_settings = lambda *a, **k: note("    <would open settings>")
 W.keep_clip = lambda *a, **k: None
+W.STATE_PATH = Path(tempfile.mkdtemp()) / "state.json"
+W.CLIPS_DIR = Path(tempfile.mkdtemp())
+W.scrub_old_text = lambda: None                    # the real log is none of this test's business
 typed = []
 slow_typing = [0.0]; upset = [False]   # upset: our own typing makes the system report the key as up
 def fake_paste(text, cfg):
