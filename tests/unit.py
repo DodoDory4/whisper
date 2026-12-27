@@ -689,6 +689,10 @@ files = list((store.DATA_DIR / "pending").glob("*.npy"))
 check("key let go: the take is on disk before it is worked on", job[0] == "take" and len(files) == 1 and job[5] == files[0], (job[0], files))
 saved = np.load(files[0]).astype(np.float32) / 32767.0
 check("pending: it is the same sound", saved.size == spoken.size and float(np.max(np.abs(saved - spoken))) < 1e-3)
+app3 = W.WhisperApp(W.merge(cfg, {"hotkey": {"min_seconds": 0.3}})); app3.hud = Hud(); app3.cleaner = None; app3.recorder = EndRec(); logs.clear()
+app3.state = W.RECORDING; app3.pressed_at = time.monotonic() - 0.1; app3._end(time.monotonic())
+check("key let go: a tap is said in the log, and nothing is kept or worked on", app3.jobs.empty() and any("too short for a dictation" in l for l in logs)
+      and len(list((store.DATA_DIR / "pending").glob("*.npy"))) == 1, list(logs))
 app2 = W.WhisperApp(cfg); app2.hud = Hud(); app2.cleaner = None; app2.engines = engines(hello)   # "the next start"
 left = app2.pending.leftovers()
 check("after a crash: the next start finds the take", len(left) == 1 and left[0].stem.endswith("-auto"), [l.name for l in left])

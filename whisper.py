@@ -1826,7 +1826,8 @@ class WhisperApp:
         self.app = ui.ensure_app()
         if self.cfg["ui"].get("hud", True):
             try:
-                self.hud = ui.Island(lambda: self.recorder.level, on_click=self._island_clicked)
+                self.hud = ui.Island(lambda: self.recorder.level, on_click=self._island_clicked,
+                                     on_place=lambda where: log(f"island: {where}"))
                 self.hud.tag = self.engines.language.upper()
             except Exception as exc:  # noqa: BLE001
                 log(f"hud disabled: {exc}")
@@ -1860,6 +1861,8 @@ class WhisperApp:
             ensure_microphone_access()
             threading.Thread(target=scrub_old_text, daemon=True).start()
             log(f"ready — hold {self.trigger.replace('_', ' ').title()} and talk")
+            if self.menu is not None:  # macOS hides an icon that finds no room beside the notch, without a word
+                self.ui.on_main(lambda: log(f"menu bar: the microphone icon is {self.menu.where()}"))
         except BaseException as exc:  # noqa: BLE001 - a start that fails must end the program, not leave half of one
             log(f"could not start: {exc!r}")
             self._force_exit(0, 1)
@@ -2502,6 +2505,8 @@ class WhisperApp:
         if held < float(self.cfg["hotkey"]["min_seconds"]) or audio.size == 0:
             if chunker is not None:
                 chunker.cancel()
+            if audio.size:  # a tap: said in the log, or a "listening…" line with nothing after it looks like a hang
+                log(f"the key was let go after {held:.2f}s: too short for a dictation")
             if audio.size == 0 and held >= 1.0:  # cannot happen after _mic_live, but never be silent
                 log(f"the microphone sent no sound at all in {held:.1f}s")
                 self.recorder.stale = True

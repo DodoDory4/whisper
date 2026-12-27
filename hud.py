@@ -400,10 +400,12 @@ class Island:
     or None), `flash(mode, seconds, ...)` for a moment's message once nothing else is going on
     ("done" with words=N, "missed" / "note" with text=..., action=... for a clickable chip)."""
 
-    def __init__(self, level_source=None, on_click=None):
+    def __init__(self, level_source=None, on_click=None, on_place=None):
         self.app = ensure_app()
         self.level_source = level_source or (lambda: 0.0)
         self.on_click = on_click
+        self.on_place = on_place     # told in words where the island sits, each time that changes
+        self._placed = ""
         self.tag = ""
         self._lock = threading.Lock()
         self._want: str | None = None                 # any thread, under the lock
@@ -610,6 +612,14 @@ class Island:
         panel.orderFrontRegardless()
         self.panel, self.view = panel, view
         self._panel_at = time.monotonic()
+        placed = (f"at the notch ({nw:.0f} x {nh:.0f} points)" if notch is not None else "a capsule under the menu bar (no notch)") \
+            + f" on a {frame.size.width:.0f} x {frame.size.height:.0f} screen"
+        if placed != self._placed and self.on_place is not None:
+            self._placed = placed
+            try:
+                self.on_place(placed)
+            except Exception:  # noqa: BLE001 - a line for the log must never cost the island
+                pass
 
     def _clicked(self) -> None:
         if self.on_click is not None:
@@ -753,6 +763,19 @@ class MenuBar:
 
     def show(self, code: str) -> None:  # the language changed elsewhere; the menu is rebuilt when it opens
         pass
+
+    def where(self) -> str:
+        """Where the microphone sits in the menu bar, in words for the log (main thread). macOS
+        gives an icon that finds no room beside the notch no place at all, and tells nobody."""
+        try:
+            window = self.item.button().window()
+            screen = window.screen() if window is not None else None
+            if screen is None or not window.occlusionState() & AppKit.NSWindowOcclusionStateVisible:
+                return "hidden: macOS found no room for it in the menu bar"
+            frame, whole = window.frame(), screen.frame()
+            return f"shown, {whole.origin.x + whole.size.width - frame.origin.x - frame.size.width:.0f} points from the right edge"
+        except Exception as exc:  # noqa: BLE001
+            return f"somewhere unknown ({type(exc).__name__})"
 
     def open(self) -> None:
         """Open the menu as if the microphone in the menu bar was clicked (main thread)."""
