@@ -39,6 +39,8 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 import Quartz
+
+import store
 from CoreFoundation import (
     CFRunLoopAddSource,
     CFRunLoopGetCurrent,
@@ -52,6 +54,7 @@ CONFIG_PATH = ROOT / "config.toml"
 STATE_PATH = ROOT / ".whisper-state.json"
 LANGUAGES = {"auto": "Auto (English / Nederlands)", "en": "English", "nl": "Nederlands"}
 TARGET_SAMPLE_RATE = 16000
+VERSION = "3.0"
 
 SOUND_START = "/System/Library/Sounds/Tink.aiff"
 SOUND_STOP = "/System/Library/Sounds/Pop.aiff"
@@ -546,7 +549,7 @@ def keep_clip(sent_audio: np.ndarray | None, raw_audio: np.ndarray, mic_rate: in
         peak = float(np.max(np.abs(raw_audio))) if raw_audio.size else 0.0
         rms = float(np.sqrt(np.mean(np.square(raw_audio)))) if raw_audio.size else 0.0
         info = {
-            "text": text, "language": language, "mic_rate": mic_rate, "device": device,
+            "words": len(text.split()), "language": language, "mic_rate": mic_rate, "device": device,
             "seconds": round(raw_audio.size / TARGET_SAMPLE_RATE, 2),
             "peak": round(peak, 4), "rms": round(rms, 5),
         }
@@ -581,9 +584,44 @@ def save_state(**changes) -> None:
     state = load_state()
     state.update(changes)
     try:
-        STATE_PATH.write_text(json.dumps(state))
+        tmp = STATE_PATH.with_name(STATE_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(state))
+        os.replace(tmp, STATE_PATH)  # one step: a crash can't leave half a file
     except OSError as exc:
         log(f"could not save settings: {exc}")
+
+
+def apply_settings(cfg: dict, state: dict | None = None) -> dict:
+    """What was chosen in the menu bar (kept in the state file, never in git) wins over config.toml."""
+    state = load_state() if state is None else state
+    if isinstance(state.get("dictionary"), list):
+        cfg["model"]["dictionary"] = [str(w).strip() for w in state["dictionary"] if str(w).strip()]
+    if isinstance(state.get("sounds"), bool):
+        cfg["ui"]["sounds"] = state["sounds"]
+    if isinstance(state.get("fix"), bool):
+        cfg["cleanup"]["enabled"] = state["fix"]
+    if state.get("trigger") in MODIFIER_TRIGGERS or state.get("trigger") in KEY_TRIGGERS:
+        cfg["hotkey"]["trigger"] = state["trigger"]
+    return cfg
+
+
+def front_app() -> str:
+    """Name of the app in front ("Mail"); "" when it can't be told."""
+    try:
+        import AppKit
+        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        return str(app.localizedName() or "") if app is not None else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def mic_kind(name: str) -> str:
+    low = name.lower()
+    if "macbook" in low or "built-in" in low or "ingebouwd" in low:
+        return "builtin"
+    if "airpods" in low or "bluetooth" in low or "beats" in low or "headset" in low:
+        return "bluetooth"
+    return "other"
 
 
 def load_language(default: str) -> str:
@@ -734,7 +772,7 @@ class Scribe:
         self._close_locked()
         self.conn = http.client.HTTPSConnection(self.HOST, timeout=self.timeout)
         self.conn.connect()
-        self.last_used = time.monotonic()
+        self.last_used = time.time()  # wall clock: it keeps counting while the Mac sleeps
 
     def _close_locked(self) -> None:
         if self.conn is not None:
@@ -748,7 +786,7 @@ class Scribe:
         if not self.lock.acquire(blocking=False):
             return  # in use, or another warm-up is still trying: don't queue up behind it
         try:
-            if self.conn is None or self.conn.sock is None or (time.monotonic() - self.last_used > 45.0):
+            if self.conn is None or self.conn.sock is None or (time.time() - self.last_used > 45.0):
                 try:
                     self._open_locked()
                 except OSError:
@@ -785,7 +823,7 @@ class Scribe:
                     self.conn.request("POST", "/v1/speech-to-text", body, headers)
                     resp = self.conn.getresponse()
                     raw = resp.read()
-                    self.last_used = time.monotonic()
+                    self.last_used = time.time()
                     status = resp.status
                 except (OSError, http.client.HTTPException):
                     self._close_locked()
@@ -794,7 +832,7 @@ class Scribe:
                     continue
             data = json.loads(raw) if raw else {}
             if status != 200:
-                raise RuntimeError(f"ElevenLabs {status}: {str(data)[:120]}")
+                raise RuntimeError(f"ElevenLabs {status}")
             return clean_transcript(str(data.get("text", "")))
         return ""
 
@@ -1393,6 +1431,10 @@ class WhisperApp:
         self._fix_too_long = (10 ** 9, 0.0)  # (words, when): it did so twice in a row, up to that many words
         self._dead_takes = 0               # takes in a row without any sound from the microphone
         self._warned: dict[str, float] = {}
+        self._show_lock = threading.Lock()
+        self.history = store.History()
+        self.stats = store.Stats()
+        self.pending = store.Pending()
         self.processor = threading.Thread(target=self._processor, daemon=True)
         self.watchdog = threading.Thread(target=self._watchdog, daemon=True)
 
@@ -1708,9 +1750,11 @@ class WhisperApp:
 
     def _show(self, state: str) -> None:
         if self.hud is not None:
-            busy = state == BUSY or self.jobs.unfinished_tasks > 0
-            mode = "starting" if self._starting else "listening" if state == RECORDING else "working" if busy else None
-            self.hud.set(mode)
+            with self._show_lock:  # (the worker and the processor both come here)
+                state = self.state
+                busy = state == BUSY or self.jobs.unfinished_tasks > 0
+                mode = "starting" if self._starting else "listening" if state == RECORDING else "working" if busy else None
+                self.hud.set(mode)
 
     def _warn(self, key: str, title: str, message: str, pane: str | None = None) -> None:
         """Tell the user about a problem they have to fix themselves, at most once per 10 minutes."""
@@ -1722,17 +1766,22 @@ class WhisperApp:
         if pane:
             open_settings(pane)
 
-    def _missed(self, seconds: float, sound: bool) -> None:
-        """A take ends with nothing typed: show it (and say it) instead of just vanishing."""
+    def _missed(self, seconds: float, sound: bool, why: str = "") -> None:
+        """A take ends with nothing typed: show it (and say it) instead of just vanishing.
+        sound=True: there was something to type and it did not arrive, so the island says so in words."""
         if seconds < 0.4:  # a brush of the key, not a dictation
             return
         if self.hud is not None:
-            self.hud.flash("missed", 1.2)
+            if sound:
+                self.hud.flash("missed", 2.6, text=why or "Didn't catch that — try again")
+            else:
+                self.hud.flash("missed", 1.2)
         if sound:
             play(self.cfg, SOUND_MISSED)
 
     def _dead_mic(self, seconds: float) -> None:
-        self._missed(seconds, sound=True)
+        self._missed(seconds, sound=True, why=f"No sound from {self.recorder.device}")
+        self.stats.add(outcome="dead_mic", v=VERSION, audio=seconds, mic=mic_kind(self.recorder.device))
         self._dead_takes += 1
         if self._dead_takes >= 2:
             self._warn("mic", "Whisper hears no sound",
@@ -1876,15 +1925,23 @@ class WhisperApp:
                 self.recorder.stale = True
                 self._dead_mic(held)
             return
-        self.jobs.put((audio, self.recorder.rate, chunker, lang))
+        kept = self.pending.save(audio, lang)  # a crash or restart from here on can't lose the take
+        self.jobs.put(("take", audio, self.recorder.rate, chunker, lang, kept))
 
     def _processor(self) -> None:
         while True:
-            audio, rate, chunker, lang = self.jobs.get()
+            job = self.jobs.get()
             self.job_since = time.monotonic()
             self._show(self.state)
             try:
-                self._process(audio, rate, chunker, lang)
+                if job[0] == "take":
+                    _, audio, rate, chunker, lang, kept = job
+                    self._process(audio, rate, chunker, lang)
+                    self.pending.done(kept)  # after an error it stays, and the next start finishes it
+                elif job[0] == "again":
+                    self._type_again(job[1])
+                elif job[0] == "recover":
+                    self._recover(job[1])
             except Exception as exc:  # noqa: BLE001
                 log(f"error: {exc}")
                 play(self.cfg, SOUND_ERROR)
@@ -1893,6 +1950,43 @@ class WhisperApp:
                 self.job_since = None
                 self.jobs.task_done()
                 self._show(self.state)
+
+    def type_again(self, item_id: str) -> None:
+        """Menu bar: type an earlier dictation once more, into whatever has the cursor now."""
+        self.jobs.put(("again", item_id))
+
+    def _type_again(self, item_id: str) -> None:
+        item = self.history.get(item_id)
+        if item is None or not self.cfg["output"]["paste"]:
+            return
+        log(f"typing an earlier dictation again ({item['words']} words)")
+        self.typed_at = time.monotonic()
+        paste_text(item["text"], self.cfg)
+        self.typed_at = time.monotonic()
+        if not can_type():
+            self._missed(1.0, sound=True, why="Couldn't type it — it's kept in the menu")
+        elif self.hud is not None:
+            self.hud.flash("done", 1.0, words=item["words"])
+
+    def _recover(self, leftovers: list) -> None:
+        """Takes an earlier run did not finish (crash, restart, update): into the history, not typed
+        (the cursor is somewhere else by now)."""
+        saved = 0
+        for path, audio, lang in leftovers:
+            try:
+                prepared = prepare_audio(audio)
+                text = ""
+                if prepared is not None:
+                    text, _ = self.engines.listen(prepared, lang if lang in LANGUAGES else "auto")
+                if text and not is_hallucination(text):
+                    self.history.add(text, app="", language=lang)
+                    saved += 1
+            finally:
+                self.pending.done(path)
+        if saved:
+            log(f"finished {saved} dictation(s) left over from an earlier run; they are in the menu")
+            if self.hud is not None:
+                self.hud.flash("note", 5.0, text=f"Recovered {saved} dictation{'s' if saved > 1 else ''} — in the menu")
 
     def _process(self, raw_audio: np.ndarray, rate: int, chunker: LiveChunker | None, lang: str) -> None:
         started = time.monotonic()
@@ -1916,6 +2010,8 @@ class WhisperApp:
         text = ""
         chunk_count = 0
         complete = True
+        redo_kind = fix_kind = "none"
+        front_then = front_app()
         if chunker is not None:
             chunked_text, chunk_count = chunker.finish(timeout=15.0)
             if chunked_text:
@@ -1926,16 +2022,21 @@ class WhisperApp:
             text, complete = self.engines.listen(audio, lang)
 
         if text and is_hallucination(text):
-            log(f"ignored noise ({text!r})")
+            log(f"ignored a stock phrase ({len(text.split())} words): not what was said")
             text = ""
 
         # Dutch: Parakeet is fast but mishears Dutch words; redo the take on the better Dutch engine.
+        # Everything after the local engine (Dutch redo, grammar fix) is a bonus that must fit in
+        # one budget counted from the moment the key was let go; past it, the best text so far is
+        # typed. The local engine always gets at least 1.2 s of it left.
+        local_s = time.monotonic() - started
+        budget = max(min(6.0, 3.0 + 0.06 * seconds), local_s + 1.2)
         detected = lang if lang in ("en", "nl") else text_language(text)
         if text and detected == "nl" and self.engines.active_engine_name(lang) == "parakeet":
-            better = self.engines.redo_dutch(audio, deadline=2.5 + 0.1 * audio.size / TARGET_SAMPLE_RATE)
+            redo_for = min(2.5 + 0.1 * audio.size / TARGET_SAMPLE_RATE, budget - local_s - 0.4)
+            better = self.engines.redo_dutch(audio, deadline=redo_for)
             if better and not is_hallucination(better):
-                if better != text:
-                    log(f"parakeet: {text}")
+                redo_kind = store.change_kind(text, better)
                 text, complete = better, True
 
         speech_s = time.monotonic() - started
@@ -1944,40 +2045,63 @@ class WhisperApp:
         fix_lang = text_language(text) if lang == "auto" else lang
         if fix_lang not in ("en", "nl"):
             fix_lang = None if lang == "auto" else lang
-        if text and self.cleaner is not None and self._needs_cleanup(text, fix_lang or lang):
+        late: dict = {}  # filled by a grammar fix that arrives after its text was typed
+        if (text and self.cleaner is not None and self.cfg["cleanup"].get("enabled", True)
+                and self._needs_cleanup(text, fix_lang or lang)):
             fix_started = time.monotonic()
-            text = self._fix(text, fix_lang)
-            fix_s = time.monotonic() - fix_started
-            if text != raw_heard:
-                log(f"heard: {raw_heard}")
+            left = budget - (fix_started - started)
+            if left >= 0.3:
+                text = self._fix(text, fix_lang, limit=left, late=late)
+                fix_s = time.monotonic() - fix_started
+                fix_kind = store.change_kind(raw_heard, text)
+            else:
+                fix_kind = "skipped"
+                log(f"no time left for the grammar fix ({left:.1f}s); typed as heard")
 
         # Save clip asynchronously off the critical path.
         clip = (audio, raw_audio, rate, raw_heard, lang, self.recorder.device)
         threading.Thread(target=keep_clip, args=clip, daemon=True).start()
 
+        numbers = dict(v=VERSION, audio=seconds, lang=fix_lang or lang, stt=speech_s, fix=fix_s,
+                       chunks=chunk_count, redo=redo_kind, fixed=fix_kind, complete=complete,
+                       mic=mic_kind(self.recorder.device))
         if not text:
             log("nothing transcribed" if complete else "nothing transcribed, although there was speech in the take")
             self._missed(seconds, sound=not complete)
+            self.stats.add(outcome="nothing" if complete else "missed", **numbers)
             return
 
         total_s = time.monotonic() - started
+        words = len(text.split())
         extra = f" [{chunk_count} chunks]" if chunk_count > 1 else ""
         if not complete:
             extra += " [some speech may be missing]"
+        front_now = front_app()
+        # Kept before it is typed: whatever happens to the keystrokes, the words are not lost.
+        item = self.history.add(text, app=front_now, language=fix_lang or lang)
+        if item is not None:
+            late["item"] = item["id"]
+            if "text" in late:  # the fix came in between
+                self.history.update(item["id"], late["text"])
+        outcome = "typed"
         if self.cfg["output"]["paste"]:
-            log(f"{total_s:.2f}s (stt {speech_s:.2f} + fix {fix_s:.2f}){extra}  {text}")
+            log(f"{total_s:.2f}s (stt {speech_s:.2f} + fix {fix_s:.2f}){extra}  {words} words")
             self.typed_at = time.monotonic()
             paste_text(text, self.cfg)
             self.typed_at = time.monotonic()
             if not can_type():  # macOS drops every keystroke without a word
                 log("could not type that: the Accessibility permission is off")
-                self._missed(max(seconds, 0.8), sound=True)
+                outcome = "not_typed"
+                self._missed(max(seconds, 0.8), sound=True, why="Couldn't type it — it's kept in the menu")
                 self._warn("typing", "Whisper can't type",
                            "Turn on Whisper under Privacy & Security > Accessibility.", "accessibility")
+            elif self.hud is not None:
+                self.hud.flash("done", 1.0, words=words)
         else:
             print(text, flush=True)
+        self.stats.add(outcome=outcome, total=total_s, words=words, moved=bool(front_then and front_now != front_then), **numbers)
 
-    def _fix(self, text: str, fix_lang: str | None) -> str:
+    def _fix(self, text: str, fix_lang: str | None, limit: float | None = None, late: dict | None = None) -> str:
         """Grammar fix with a deadline: a slow fixer must never hold the text back.
         Cloud fixer: past the deadline the text is typed as heard and the fixer rests for 30 s,
         unless its answer still arrives (one slow answer is no reason to rest; two in a row are).
@@ -1986,6 +2110,8 @@ class WhisperApp:
         words = len(text.split())
         local = hasattr(self.cleaner, "timeout")
         budget = min(8.0, 2.0 + 0.06 * words) if local else min(5.0, 2.0 + 0.025 * words)
+        if limit is not None:
+            budget = max(0.3, min(budget, limit))
         now = time.monotonic()
         if now < self._fix_off_until:
             return text
@@ -2004,6 +2130,10 @@ class WhisperApp:
                 return
             if out.get("late") and out["text"] != text:
                 self._fix_off_until = 0.0  # slow this once, but it works: no need to rest
+            if out.get("improve") and late is not None and out["text"] != text:
+                late["text"] = out["text"]  # typed as heard already: the menu gets the better version
+                if "item" in late:
+                    self.history.update(late["item"], out["text"])
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
@@ -2020,6 +2150,7 @@ class WhisperApp:
             return out["text"]
         self._fix_misses += 1
         self._fix_off_until = time.monotonic() + 30
+        out["improve"] = True
         if self._fix_misses < 2:
             out["late"] = True
             if out.get("text", text) != text:  # the answer came in this very moment

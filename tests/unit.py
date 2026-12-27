@@ -7,6 +7,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "stubs")); sys.path.insert(0, sys.argv[1] if len(sys.argv) > 1 else str(HERE.parent))
 import numpy as np
+import tempfile
+import store
+store.DATA_DIR = Path(tempfile.mkdtemp())  # history and numbers of these checks never touch the real ones
 import whisper as W
 SR = 16000
 logs = []
@@ -278,7 +281,7 @@ check("local model: tried again after 10 minutes", app._fix(long_text, "en") == 
 class Hud:
     def __init__(self): self.events = []
     def set(self, m): self.events.append(("set", m))
-    def flash(self, m, s): self.events.append(("flash", m))
+    def flash(self, m, s, **info): self.events.append(("flash", m)); self.info = info
 import io, contextlib
 def process(raw, script, whisper_text=None, cleaner=None, lang="auto"):
     app = W.WhisperApp(W.merge(cfg, {"output": {"paste": False}})); app.hud = Hud(); app.cleaner = cleaner
@@ -312,7 +315,7 @@ logs.clear(); app.hud.events.clear(); app.engines = engines([("Hello there.", [(
 check("process: cannot type, second take -> still flash + sound", ("flash", "missed") in app.hud.events and any("Funk" in l for l in logs) and not any("notify" in l for l in logs), list(logs))
 W.can_type = lambda: True
 typed.clear(); lg, app = process_typing(a, [("Hello there.", [(0.8, 1.0), (1.1, 1.5), (1.55, 1.75)])])
-check("process: can type -> typed, no flash", typed == ["Hello there."] and not app.hud.events and not any("<sound" in l for l in lg), (typed, lg))
+check("process: can type -> typed, the island says done with the word count", typed == ["Hello there."] and app.hud.events == [("flash", "done")] and app.hud.info == {"words": 2} and not any("<sound" in l for l in lg), (typed, app.hud.events, lg))
 
 # 7. _begin: the pill is only red when the microphone delivers sound
 class FakeRec:
@@ -554,5 +557,183 @@ check("sounds: helper unusable -> played the old way, no error", err is None and
 live_helper.stdin.close(); live_helper.wait(timeout=3)
 check("sounds: helper ends when Whisper does", live_helper.poll() is not None)
 os.environ["PATH"] = old_path; W._player = None
+
+# 14. history and numbers kept on the Mac
+import json, tempfile, stat as _stat
+import store as S
+tmp = Path(tempfile.mkdtemp())
+h = S.History(tmp / "d" / "history.json", keep=3, days=7)
+check("history: empty at first", h.items() == [])
+check("history: blank text is not kept", h.add("   ") is None and h.items() == [])
+t0 = time.time()
+for n, txt in enumerate(["one two", "three", "vier vijf zes", "seven"]):
+    h.add(txt, app="Notes", language="en", when=t0 + n)
+got = h.items()
+check("history: newest first, only the last 3", [i["text"] for i in got] == ["seven", "vier vijf zes", "three"], [i["text"] for i in got])
+check("history: counts words, keeps the app", got[1]["words"] == 3 and got[1]["app"] == "Notes")
+check("history: ids differ", len({i["id"] for i in got}) == 3)
+check("history: file and folder are private", _stat.S_IMODE(os.stat(tmp / "d" / "history.json").st_mode) == 0o600
+      and _stat.S_IMODE(os.stat(tmp / "d").st_mode) == 0o700)
+h2 = S.History(tmp / "d" / "history.json", keep=3, days=7)
+check("history: survives a restart", [i["text"] for i in h2.items()] == ["seven", "vier vijf zes", "three"])
+check("history: get by id", h2.get(got[0]["id"])["text"] == "seven" and h2.get("nope") is None)
+h3 = S.History(tmp / "d" / "history.json", keep=3, days=7)
+h3.add("old", when=time.time() - 8 * 86400)
+check("history: older than a week is dropped", "old" not in [i["text"] for i in h3.items()])
+(tmp / "d" / "history.json").write_text("{broken")
+check("history: a damaged file starts empty, no error", S.History(tmp / "d" / "history.json").items() == [])
+h4 = S.History(tmp / "d" / "history.json"); h4.enabled = False
+check("history: switched off keeps nothing", h4.add("secret") is None and h4.items() == [])
+h2.clear()
+check("history: clear", S.History(tmp / "d" / "history.json").items() == [])
+same_ms = S.History(tmp / "e.json")
+a1 = same_ms.add("a", when=1000.0); a2 = same_ms.add("b", when=1000.0)
+check("history: two in the same millisecond get different ids", a1["id"] != a2["id"])
+
+st = S.Stats(tmp / "d" / "stats.jsonl", keep=10)
+row = st.add(outcome="typed", total=1.23456, words=7, lang="nl", fixed=True, text="this is a whole sentence", note="two words")
+check("stats: numbers and short labels are kept", row["outcome"] == "typed" and row["total"] == 1.235 and row["words"] == 7 and row["fixed"] is True)
+check("stats: anything that looks like a sentence is refused", "text" not in row and "note" not in row, row)
+check("stats: a long word is refused too", "x" not in st.add(x="a" * 25))
+for n in range(30):
+    st.add(n=n)
+rows = st.rows()
+check("stats: the file is trimmed to the newest rows", 10 <= len(rows) <= 12 and rows[-1]["n"] == 29, len(rows))
+check("stats: file is private", _stat.S_IMODE(os.stat(tmp / "d" / "stats.jsonl").st_mode) == 0o600)
+check("stats: filter and last", [r["n"] for r in st.rows(last=2)] == [28, 29] and st.rows(n=29)[0]["n"] == 29)
+check("stats: missing file -> no rows", S.Stats(tmp / "none.jsonl").rows() == [])
+raw = (tmp / "d" / "stats.jsonl").read_text()
+check("stats: no sentence ever reaches the file", "whole sentence" not in raw and "two words" not in raw)
+
+check("change: same", S.change_kind("Hi there.", "Hi there.") == "same")
+check("change: marks only", S.change_kind("hi there", "Hi, there!") == "marks")
+check("change: words removed", S.change_kind("um hi uh there there", "Hi there.") == "removed")
+check("change: rewrite", S.change_kind("hi their", "Hi there.") == "rewrite")
+check("percentile", S.percentile([1, 2, 3, 4, 5], 50) == 3 and S.percentile([1, 2, 3, 4, 5], 100) == 5 and S.percentile([], 50) != S.percentile([], 50))
+
+# 15. nothing is lost, nothing private is written down
+spoken = np.concatenate((noise(0.3), voice(1.0), noise(0.3)))
+store.DATA_DIR = Path(tempfile.mkdtemp())
+hello = [("Hello there.", [(0.8, 1.0), (1.1, 1.5), (1.55, 1.75)])]
+W.can_type = lambda: True
+seen_at_typing = []
+app = W.WhisperApp(cfg); app.hud = Hud(); app.cleaner = None; app.engines = engines(hello); logs.clear()
+W.paste_text = lambda text, c: seen_at_typing.append([i["text"] for i in app.history.items()])
+app._process(spoken, 48000, None, "auto")
+check("history: the words are kept before they are typed", seen_at_typing == [["Hello there."]], seen_at_typing)
+rows = app.stats.rows()
+check("numbers: one row per take with outcome and timings", len(rows) == 1 and rows[0]["outcome"] == "typed" and rows[0]["words"] == 2
+      and rows[0]["v"] == W.VERSION and rows[0]["total"] >= 0 and rows[0]["fixed"] == "none" and rows[0]["mic"] == "other", rows)
+check("numbers and log hold not a word of the dictation", "Hello" not in (store.DATA_DIR / "stats.jsonl").read_text()
+      and not any("Hello" in l or "there." in l for l in logs) and any("2 words" in l for l in logs), list(logs))
+app.hud.events.clear(); app.engines = engines([("", []), ("", []), ("", [])]); app._process(spoken, 48000, None, "auto")
+check("missed take: the island says so in words", ("flash", "missed") in app.hud.events and "catch" in app.hud.info.get("text", ""), app.hud.info)
+check("missed take: counted, not in the history", app.stats.rows()[-1]["outcome"] == "missed" and len(app.history.items()) == 1, app.stats.rows()[-1])
+app.hud.events.clear(); app._process(noise(3.0, 0.00005), 48000, None, "auto")
+check("dead microphone: the island names the microphone", "No sound from" in app.hud.info.get("text", "") and app.stats.rows()[-1]["outcome"] == "dead_mic", app.hud.info)
+
+# the grammar fix shares the take's time budget; a late answer still reaches the history
+typed.clear(); W.paste_text = lambda text, c: typed.append(text)
+app = W.WhisperApp(cfg); app.hud = Hud(); app.engines = engines([("um hello there this is a longer sentence to fix", full)]); app.cleaner = Slow(0.0)
+app._process(spoken, 48000, None, "en")
+check("fix in time: fixed text typed and kept", typed == ["UM HELLO THERE THIS IS A LONGER SENTENCE TO FIX"] and app.history.items()[0]["text"] == typed[0]
+      and app.stats.rows()[-1]["fixed"] == "marks", (typed, app.stats.rows()[-1]))
+typed.clear(); app.engines = engines([("um hello there this is a longer sentence to fix", full)]); app.cleaner = Slow(2.6, out="Hello there, this is a longer sentence to fix.")
+t = time.monotonic(); app._process(spoken, 48000, None, "en"); dt = time.monotonic() - t
+first = app.history.items()[0]["text"]; time.sleep(0.9)
+check("slow fix: typed as heard at the deadline", typed == ["um hello there this is a longer sentence to fix"] and 2.0 <= dt < 2.9 and first == typed[0], (typed, round(dt, 2)))
+check("slow fix: the better version reaches the history when it arrives", app.history.items()[0]["text"] == "Hello there, this is a longer sentence to fix."
+      and app.history.items()[0].get("improved") is True, app.history.items()[0])
+budgets = []
+class Timed(Slow):
+    def fix(self, text, language=None): budgets.append(1); return super().fix(text, language)
+app = W.WhisperApp(cfg); app.hud = Hud(); app.cleaner = Timed(0.0)
+orig_fix = app._fix
+app._fix = lambda text, lang, limit=None, late=None: (budgets.append(round(limit, 1)), orig_fix(text, lang, limit=limit, late=late))[1]
+class SlowEngines:
+    language = "en"
+    def __init__(self, wait): self.wait = wait
+    def listen(self, audio, lang=None, rescue=True): time.sleep(self.wait); return "um hello there this is a longer sentence to fix", True
+    def active_engine_name(self, lang=None): return "parakeet"
+    def redo_dutch(self, audio, deadline): return ""
+app.engines = SlowEngines(0.0); app._process(spoken, 48000, None, "en")
+check("budget: about 3 s for a short take's fix", 2.8 <= budgets[0] <= 3.2, budgets)
+budgets.clear(); app.engines = SlowEngines(2.5); app._process(spoken, 48000, None, "en")
+check("budget: a slow local engine still leaves the fix 1.2 s", 1.0 <= budgets[0] <= 1.3, budgets)
+app.cfg = W.merge(cfg, {"cleanup": {"enabled": False}}); budgets.clear(); app.engines = SlowEngines(0.0); app._process(spoken, 48000, None, "en")
+check("grammar fix switched off in the menu -> not asked", budgets == [], budgets)
+redo_limits = []
+class Dutch(SlowEngines):
+    def listen(self, audio, lang=None, rescue=True): return "dit is een nederlandse zin", True
+    def redo_dutch(self, audio, deadline): redo_limits.append(deadline); return "Dit is een Nederlandse zin."
+app = W.WhisperApp(cfg); app.hud = Hud(); app.cleaner = None; app.engines = Dutch(0.0); typed.clear(); app._process(spoken, 48000, None, "nl")
+check("Dutch redo: used, and held to the budget", typed == ["Dit is een Nederlandse zin."] and 2.4 <= redo_limits[0] <= 2.7 and app.stats.rows()[-1]["redo"] == "marks", (typed, redo_limits, app.stats.rows()[-1]))
+
+# typing an earlier dictation again goes through the same queue as the takes
+app = W.WhisperApp(cfg); app.hud = Hud(); app.cleaner = None
+item = app.history.add("Type me again please.", app="Notes")
+typed.clear(); app.type_again(item["id"]); job = app.jobs.get(); app._type_again(job[1]); app.jobs.task_done()
+check("paste again: typed, island says done", job[0] == "again" and typed == ["Type me again please."] and app.hud.events == [("flash", "done")], (job, typed, app.hud.events))
+typed.clear(); app._type_again("no-such-id")
+check("paste again: an entry that is gone types nothing", typed == [])
+
+# the sound of a take is on disk from key release until its text is in the history
+class EndRec(FakeRec):
+    def stop(self, wait=True): self.stopped += 1; return spoken
+app = W.WhisperApp(cfg); app.hud = Hud(); app.cleaner = None; app.recorder = EndRec(); app.engines = engines(hello)
+app.state = W.RECORDING; app.pressed_at = time.monotonic() - 2.0; app._end(time.monotonic())
+job = app.jobs.get()
+files = list((store.DATA_DIR / "pending").glob("*.npy"))
+check("key let go: the take is on disk before it is worked on", job[0] == "take" and len(files) == 1 and job[5] == files[0], (job[0], files))
+saved = np.load(files[0]).astype(np.float32) / 32767.0
+check("pending: it is the same sound", saved.size == spoken.size and float(np.max(np.abs(saved - spoken))) < 1e-3)
+app2 = W.WhisperApp(cfg); app2.hud = Hud(); app2.cleaner = None; app2.engines = engines(hello)   # "the next start"
+left = app2.pending.leftovers()
+check("after a crash: the next start finds the take", len(left) == 1 and left[0][2] == "auto" and left[0][1].size == spoken.size, [(str(l[0].name), l[2]) for l in left])
+typed.clear(); logs.clear(); before = len(app2.history.items()); app2._recover(left)
+check("after a crash: it lands in the history, is not typed, and the island says so",
+      len(app2.history.items()) == before + 1 and app2.history.items()[0]["text"] == "Hello there." and typed == []
+      and ("flash", "note") in app2.hud.events and "Recovered 1 dictation" in app2.hud.info["text"] and not list((store.DATA_DIR / "pending").glob("*")), (typed, app2.hud.events, logs))
+p1 = app2.pending.save(spoken, "nl"); l1 = app2.pending.leftovers(); l2 = app2.pending.leftovers()
+check("a take that was tried once already is not tried a third time", len(l1) == 1 and l1[0][2] == "nl" and l2 == [] and not list((store.DATA_DIR / "pending").glob("*")), (l1, l2))
+app.pending.done(job[5])
+
+# settings chosen in the menu bar
+state_file = Path(tempfile.mkdtemp()) / "state.json"; W.STATE_PATH = state_file
+W.save_state(language="nl"); W.save_state(sounds=False, dictionary=["Malaga", " ", "Dory"], fix=False, trigger="fn")
+check("settings: saved in one step, nothing left behind", W.load_state()["language"] == "nl" and [f.name for f in state_file.parent.iterdir()] == ["state.json"], list(state_file.parent.iterdir()))
+c2 = W.apply_settings(W.merge(cfg, {}))
+check("settings: the menu bar's choices win over config.toml", c2["ui"]["sounds"] is False and c2["model"]["dictionary"] == ["Malaga", "Dory"]
+      and c2["cleanup"]["enabled"] is False and c2["hotkey"]["trigger"] == "fn", (c2["ui"], c2["model"]["dictionary"]))
+c3 = W.apply_settings(W.merge(cfg, {}), {"trigger": "banana", "sounds": "yes"})
+check("settings: nonsense in the file is ignored", c3["hotkey"]["trigger"] == cfg["hotkey"]["trigger"] and c3["ui"]["sounds"] == cfg["ui"]["sounds"])
+check("mic kind", W.mic_kind("MacBook Air Microphone") == "builtin" and W.mic_kind("Dory's AirPods Pro") == "bluetooth" and W.mic_kind("Scarlett 2i2") == "other")
+
+# 16. cloud connections after sleep, and a local fixer that died
+import cleanup as C
+kc = C._KeepAliveClient("example.invalid", 1.0); opened = []
+kc._open = lambda: opened.append(1) or setattr(kc, "last_used", time.time())
+class Sock: sock = object()
+kc.conn = Sock(); kc.last_used = time.time() - 5; kc.warm()
+check("connection used 5 s ago is kept", opened == [])
+kc.last_used = time.time() - 3600; kc.warm()   # the Mac slept: the monotonic clock would say "fresh"
+check("connection from before a sleep is opened again", opened == [1], opened)
+sc = W.Scribe("k"); so = []
+sc._open_locked = lambda: so.append(1) or setattr(sc, "last_used", time.time())
+sc.conn = Sock(); sc.last_used = time.time() - 3600; sc.warm()
+check("same for the Dutch engine's connection", so == [1], so)
+lc = C.Cleaner(Path("/nonexistent/model.gguf"), lambda m: logs.append(m)); starts = []
+lc.start = lambda: starts.append(1) or False
+logs.clear(); r1 = lc.fix("hello there"); time.sleep(0.3); r2 = lc.fix("hello again"); time.sleep(0.2)
+check("local fixer died: text typed as heard, one restart tried, said in the log", r1 == "hello there" and r2 == "hello again" and starts == [1]
+      and any("starting it again" in l for l in logs), (starts, logs))
+check("local fixer: no dictated words in its log lines", not any("hello" in l for l in logs), logs)
+lc.idle = lambda: False; lc._revived_at = -1e9; starts.clear(); lc.fix("x"); time.sleep(0.4)
+check("local fixer: not started while a microphone is open", starts == [])
+lc.idle = lambda: True; time.sleep(0.4)
+check("local fixer: started once the microphone is closed", starts == [1], starts)
+lc.stop(); lc._revived_at = -1e9; starts.clear(); lc.fix("x"); time.sleep(0.3)
+check("local fixer: never started again after Whisper began to quit", starts == [])
+check("API errors are logged by kind only", C._error_kind({"error": {"type": "rate limit", "message": "secret words here"}}) == "rate_limit" and C._error_kind("x") == "" and C._error_kind({"error": "boom"}) == "")
 
 print("\nALL PASS" if ok else "\nSOME FAILED")

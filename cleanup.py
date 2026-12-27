@@ -58,6 +58,13 @@ EXPANDABLE = {
 }
 
 
+def _error_kind(data) -> str:
+    """The short code of an API error ("rate_limit_exceeded"), without its free text."""
+    err = data.get("error") if isinstance(data, dict) else None
+    kind = (err.get("type") or err.get("code") or "") if isinstance(err, dict) else ""
+    return str(kind)[:40].replace(" ", "_")
+
+
 def _words(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
 
@@ -149,6 +156,10 @@ class Cleaner:
         self.port = 0
         self.timeout = 10.0  # seconds one fix may take; the app lowers it to its deadline per take
         self.timed_out = False  # the last fix ran out of that time
+        self._revived_at = -1e9  # when a dead server was last started again
+        self._stopped = False    # stop() was called: never start again
+        self.idle = None         # set by the app: a callable, True while no microphone is open
+        self._registered = False
 
     def _stop_leftovers(self) -> None:
         """A llama-server with our model whose Whisper is gone (it then belongs to process 1) still
@@ -169,7 +180,7 @@ class Cleaner:
 
     def start(self) -> bool:
         binary = shutil.which("llama-server")
-        if not binary or not self.model.exists():
+        if not binary or not self.model.exists() or self._stopped:
             return False
         self._stop_leftovers()
         with socket.socket() as sock:
@@ -182,7 +193,12 @@ class Cleaner:
             cmd += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "2",
                     "--spec-ngram-simple-size-m", "6", "--spec-draft-n-max", "6"]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        atexit.register(self.stop)
+        if not self._registered:
+            self._registered = True
+            atexit.register(self.stop)
+        if self._stopped:  # Whisper began to quit while this was starting
+            self._kill()
+            return False
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline and self.proc.poll() is None:
             try:
@@ -192,10 +208,33 @@ class Cleaner:
                         return True
             except Exception:  # noqa: BLE001
                 time.sleep(0.25)
-        self.stop()
+        self._kill()
         return False
 
+    def _revive(self) -> None:
+        """The model's server is gone (crashed, or killed when memory ran short): start it again in
+        the background. This take is typed as heard; at most one try per minute."""
+        now = time.monotonic()
+        if self._stopped or now - self._revived_at < 60:
+            return
+        self._revived_at = now
+        self.log("the local grammar fixer is not running; starting it again")
+
+        def again() -> None:
+            for _ in range(600):  # never start a program while a microphone is open (see whisper.play)
+                if self._stopped or self.idle is None or self.idle():
+                    break
+                time.sleep(0.1)
+            if not self._stopped and not self.start():
+                self.log("the local grammar fixer did not start; trying again in a minute")
+
+        threading.Thread(target=again, daemon=True).start()
+
     def stop(self) -> None:
+        self._stopped = True
+        self._kill()
+
+    def _kill(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -226,6 +265,7 @@ class Cleaner:
     def fix(self, text: str, language: str | None = None) -> str:
         self.timed_out = False
         if self.proc is None or self.proc.poll() is not None:
+            self._revive()
             return text
         try:
             fixed = self._ask(text, timeout=self.timeout, language=language)
@@ -235,7 +275,7 @@ class Cleaner:
             self.log(f"cleanup skipped: {exc}")
             return text
         if not looks_like_light_edit(text, fixed, self.names, language):
-            self.log(f"cleanup rejected: {fixed[:80]!r}")
+            self.log(f"cleanup rejected ({len(text.split())} words in, {len(fixed.split())} out)")
             return text
         return fixed
 
@@ -255,7 +295,7 @@ class _KeepAliveClient:
         conn = http.client.HTTPSConnection(self.host, timeout=self.timeout)
         conn.connect()
         self.conn = conn
-        self.last_used = time.monotonic()
+        self.last_used = time.time()
         return conn
 
     def _close_locked(self) -> None:
@@ -271,7 +311,9 @@ class _KeepAliveClient:
             return  # in use, or another warm-up is still trying: don't queue up behind it
         try:
             # Refresh stale idle sockets (> 45s) so the next request doesn't hit a half-closed peer.
-            if self.conn is None or self.conn.sock is None or (time.monotonic() - self.last_used > 45.0):
+            # Wall clock on purpose: time.monotonic() stands still while the Mac sleeps, and a
+            # connection from before the sleep is dead however fresh it looks.
+            if self.conn is None or self.conn.sock is None or (time.time() - self.last_used > 45.0):
                 try:
                     self._open()
                 except OSError:
@@ -291,7 +333,7 @@ class _KeepAliveClient:
                     self.conn.request("POST", path, body, req_headers)
                     resp = self.conn.getresponse()
                     raw = resp.read()
-                    self.last_used = time.monotonic()
+                    self.last_used = time.time()
                     status = resp.status
                 except (OSError, http.client.HTTPException, ValueError):
                     self._close_locked()
@@ -328,7 +370,7 @@ class ClaudeCleaner:
             {"x-api-key": self.key, "anthropic-version": "2023-06-01"},
         )
         if status != 200:
-            raise RuntimeError(f"Claude API {status}: {str(data)[:120]}")
+            raise RuntimeError(f"Claude API {status} {_error_kind(data)}")
         out = "".join(b.get("text", "") for b in data.get("content", []))
         return _strip_wrappers(text, out)
 
@@ -339,7 +381,7 @@ class ClaudeCleaner:
             self.log(f"Claude fixer failed ({exc}); using fallback")
             return self.local.fix(text, language=language) if self.local else text
         if not looks_like_light_edit(text, fixed, self.names, language):
-            self.log(f"cleanup rejected: {fixed[:80]!r}")
+            self.log(f"cleanup rejected ({len(text.split())} words in, {len(fixed.split())} out)")
             return text
         return fixed
 
@@ -388,7 +430,7 @@ class GroqCleaner:
             payload["reasoning_effort"] = "low"
         status, data = self.http.post_json(self.PATH, payload, {"Authorization": f"Bearer {self.key}"})
         if status != 200:
-            raise RuntimeError(f"Groq {status}: {str(data)[:120]}")
+            raise RuntimeError(f"Groq {status} {_error_kind(data)}")
         choices = data.get("choices") or [{}]
         raw_out = str((choices[0].get("message") or {}).get("content") or "")
         return _strip_wrappers(text, raw_out)
@@ -408,7 +450,7 @@ class GroqCleaner:
         if not fixed:
             return self._elsewhere(text, "returned nothing", language=language)
         if not looks_like_light_edit(text, fixed, self.names, language):
-            self.log(f"groq rejected: {fixed[:80]!r}")
+            self.log(f"groq rejected ({len(text.split())} words in, {len(fixed.split())} out)")
             return self._elsewhere(text, "was rejected", language=language)
         return fixed
 

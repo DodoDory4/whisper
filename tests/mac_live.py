@@ -7,6 +7,9 @@ from pathlib import Path
 NEW = sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).resolve().parent.parent); sys.path.insert(0, NEW); os.chdir(NEW)
 import numpy as np
 import Quartz
+import tempfile
+import store
+store.DATA_DIR = Path(tempfile.mkdtemp())  # this test's dictations never reach the real history or numbers
 import whisper as W
 
 out = []
@@ -73,7 +76,7 @@ flashed = []
 class Pill:
     def __init__(self): self.tag = ""
     def set(self, mode): note("    pill:", mode)
-    def flash(self, mode, seconds): flashed.append(time.monotonic()); note("    pill flash:", mode)
+    def flash(self, mode, seconds, **info): flashed.append(time.monotonic()); note("    pill flash:", mode, info if "words" in info else "")
 
 cfg = W.merge(W.load_config(), {"ui": {"sounds": True, "notifications": True}, "output": {"paste": True}})
 app = W.WhisperApp(cfg); app.trigger = "right_option"; app.hud = Pill(); app.cleaner = None
