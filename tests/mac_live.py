@@ -123,7 +123,8 @@ note(f"test speech: short {short.size / SR:.1f}s, one word {one.size / SR:.1f}s,
 def normal():
     Stream.plan = {"dead": False, "opens_after": 0.2, "audio": short}
     trigger(True); time.sleep(0.5 + short.size / SR + 0.4); trigger(False)
-scene("normal take", lambda s: has(s, "pill: starting") and has(s, "pill: listening") and has(s, "Tink") and len(typed) == 1 and "volume" in typed[0].lower() and not has(s, "flash"), normal)
+scene("normal take", lambda s: has(s, "pill: starting") and has(s, "pill: listening") and has(s, "Tink") and len(typed) == 1 and "volume" in typed[0].lower()
+      and has(s, "pill flash: done {'words': 11}") and not has(s, "flash: missed"), normal)
 
 def word():
     Stream.plan = {"dead": False, "opens_after": 0.2, "audio": one}

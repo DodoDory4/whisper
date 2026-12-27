@@ -1381,8 +1381,8 @@ class Recorder:
             return  # a microphone is open or still closing: next time
         sd._terminate()
         sd._initialize()
-        if self._seen is not None:
-            log(f"the Mac's sound devices changed; microphone now: {self.device_name()}")
+        if self._seen is not None and now[0] != self._seen[0]:  # (devices come and go all day; this is the one that matters)
+            log(f"macOS switched microphones; now: {self.device_name()}")
         self._seen = now
 
     def start(self) -> None:
@@ -1906,9 +1906,9 @@ class WhisperApp:
         if self._loading:
             return False, "Starting up…"
         if not can_type():
-            return False, "Can't type: allow Whisper under Accessibility"
+            return False, "Can't type yet — allow it in Accessibility"
         if self.tap is None or not Quartz.CGEventTapIsEnabled(self.tap):
-            return False, "The keyboard listener is off: quit and reopen Whisper"
+            return False, "Keyboard listener is off — reopen Whisper"
         if self._dead_takes >= 2:
             return False, f"No sound from {self.recorder.device}"
         return True, f"Version {VERSION}" + (f" · {self.commit}" if self.commit else "") + " · all checks passed"

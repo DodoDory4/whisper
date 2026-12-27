@@ -203,16 +203,13 @@ def _clock(seconds: float) -> str:
 # --------------------------------------------------------------------------- #
 
 def notch_of(screen):
-    """(left edge, width, height) of the screen's notch in screen coordinates, or None."""
+    """(width, height) of the screen's notch, or None. It sits in the middle of the top edge."""
     try:
         height = screen.safeAreaInsets().top
         if height <= 0:
             return None
-        left, right = screen.auxiliaryTopLeftArea(), screen.auxiliaryTopRightArea()
-        x0, x1 = left.origin.x + left.size.width, right.origin.x
-        if x1 - x0 < 40:
-            return None
-        return x0, x1 - x0, height
+        width = screen.frame().size.width - screen.auxiliaryTopLeftArea().size.width - screen.auxiliaryTopRightArea().size.width
+        return (width, height) if width >= 40 else None
     except Exception:  # noqa: BLE001 - older macOS, or a screen that doesn't say
         return None
 
@@ -409,6 +406,7 @@ class Island:
         self._mode = None
         self._panel_at = 0.0
         self._geometry: dict = {}
+        self._shape = None
         self._ticked = 0.0
 
     # -- any thread --------------------------------------------------------- #
@@ -510,8 +508,10 @@ class Island:
         self.panel.setIgnoresMouseEvents_(not clickable)
         self.view.setNeedsDisplay_(True)
         self.panel.displayIfNeeded()
-        if self._geometry.get("capsule"):
+        shape = (self._open, self._row2)
+        if self._geometry.get("capsule") and shape != self._shape:  # its shadow follows its outline
             self.panel.invalidateShadow()
+        self._shape = shape
 
     def _hide(self) -> None:
         self._drop_panel()
@@ -545,9 +545,9 @@ class Island:
             return
         frame, notch = screen.frame(), notch_of(screen)
         if notch is not None:
-            nx, nw, nh = notch
+            nw, nh = notch
             width, height = nw + 2 * (WING + FILLET) + 2, nh + ROW2 + 2
-            origin = (nx + nw / 2 - width / 2, frame.origin.y + frame.size.height - height)
+            origin = (frame.origin.x + (frame.size.width - width) / 2, frame.origin.y + frame.size.height - height)
             self._geometry = {"capsule": False, "notch_w": nw, "notch_h": nh}
         else:
             area = screen.visibleFrame()

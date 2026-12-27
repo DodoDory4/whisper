@@ -1,6 +1,6 @@
 """The real main loop, island and menu on a Mac, with nothing to see or hear: the island's panel is
 placed far outside the screen, the menu bar gets no icon, no key is listened to, the microphone is
-a stand-in and the speech engine a fake.   usage: .venv/bin/python tests/mac_ui.py [CODE_DIR] [terminate]"""
+a stand-in, the speech engine a fake and the clipboard a private one.   usage: .venv/bin/python tests/mac_ui.py [CODE_DIR] [terminate]"""
 import sys, os, time, threading, signal, subprocess, wave, uuid, tempfile
 from pathlib import Path
 NEW = sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).resolve().parent.parent); sys.path.insert(0, NEW); os.chdir(NEW)
@@ -40,8 +40,12 @@ class _Bar:
     @staticmethod
     def systemStatusBar():
         return type("B", (), {"statusItemWithLength_": lambda self, n: _Item()})()
-class _Kit:  # AppKit, but without an icon in the menu bar
-    def __getattr__(self, name): return _Bar if name == "NSStatusBar" else getattr(AppKit, name)
+private_board = AppKit.NSPasteboard.pasteboardWithUniqueName()   # the real clipboard is never touched
+class _Boards:
+    generalPasteboard = staticmethod(lambda: private_board)
+class _Kit:  # AppKit, but without an icon in the menu bar and with a clipboard of its own
+    def __getattr__(self, name):
+        return _Bar if name == "NSStatusBar" else _Boards if name == "NSPasteboard" else getattr(AppKit, name)
 hud.AppKit = _Kit()
 opened = []
 real_make = hud.Island._make_panel
@@ -87,7 +91,7 @@ cfg = W.merge(W.load_config(), {"ui": {"sounds": False, "notifications": False},
 app = W.WhisperApp(cfg)
 app._start_tap = lambda: True            # no key is listened to here
 app.engines.start = lambda: time.sleep(1.0)   # "loading", so a take can be spoken meanwhile
-app.engines.listen = lambda audio, lang, **k: ("Hello there, this is a test.", True)
+app.engines.listen = lambda audio, lang, **k: time.sleep(0.4) or ("Hello there, this is a test.", True)
 app.engines.warm_for = lambda lang=None: None
 app.engines.stop = lambda: note("    <engines stopped>")
 app._init_cleaner = lambda: None
@@ -176,9 +180,8 @@ def scenario():
         on_main(lambda: app.menu._click_recent(None, 100, entry)); time.sleep(0.6); settle()
         check("menu: a click on a dictation types it again", typed == [entry["text"]], typed)
         on_main(lambda: app.menu._click_recent(None, hud.MENU_W - 20 - 29 - 5 - 15, entry))
-        board = on_main(lambda: str(AppKit.NSPasteboard.generalPasteboard().stringForType_(AppKit.NSPasteboardTypeString)))
+        board = on_main(lambda: str(private_board.stringForType_(AppKit.NSPasteboardTypeString)))
         check("menu: a click on the copy button copies it", board == entry["text"], "(not the same)")
-        on_main(lambda: AppKit.NSPasteboard.generalPasteboard().clearContents())
         # the watchdog asks the main thread to answer
         p0 = app._pong_at; time.sleep(W.WATCHDOG_IDLE_S + 1.5)
         check("watchdog: the main thread answers its question", app._pong_at > p0 and not any("would restart" in l for l in lines), (p0, app._pong_at))
