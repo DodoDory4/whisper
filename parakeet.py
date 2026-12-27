@@ -106,6 +106,7 @@ class Parakeet:
         self._ctx = None
         self._lock = threading.Lock()
         self._noop_log = _LOG_CB(lambda level, text, ud: None)
+        self.mic_free = None      # set by the app: is no microphone open or closing? (see _times_work)
         self._can_time = False    # this library has the functions that tell when each word was spoken
         self._has_times = False   # ... and their answers passed the check on a test phrase
         self._timer = None
@@ -197,6 +198,9 @@ class Parakeet:
     def _check_times_later(self) -> None:
         """The test phrase could not be made just now (right after login, say): try once more."""
         def again() -> None:
+            end = time.monotonic() + 60
+            while self.mic_free is not None and not self.mic_free() and time.monotonic() < end:
+                time.sleep(0.2)
             if self._ctx:
                 self._has_times = self._times_work(retry=False)
                 self.log(f"parakeet: word-time check, second try: {'ok' if self._has_times else 'still failing'}")
@@ -213,6 +217,10 @@ class Parakeet:
         try:
             made = False
             for voice in ([], ["-v", "Samantha"], ["-v", "Daniel"]):  # the Mac's own voice first
+                # Never start a program while a microphone is open or closing: that holds up the
+                # sound thread, and has stalled a closing microphone for 5 s. The check waits.
+                if self.mic_free is not None and not self.mic_free():
+                    raise RuntimeError("someone is dictating; it is done a little later")
                 speech = self._test_phrase(voice)
                 if speech is None:
                     continue

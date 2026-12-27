@@ -1013,4 +1013,20 @@ check("grammar fixer: loaded once, however often the switch is clicked meanwhile
 app = fresh_app(); lf = Fixer(); app._local_fixer = lf; app.engines = Eng(); app._cleanup()
 check("the end while the fixer is still loading: its server is stopped too", lf.stopped == 1, lf.stopped)
 
+# no program is started while a microphone is closing (or, at the start, open)
+import subprocess as sp
+ran = []; real_run, real_ff, real_closing = sp.run, W.find_ffmpeg, W._mic_closing
+sp.run = lambda cmd, **k: ran.append(cmd[0]) or type("P", (), {"returncode": 0, "stdout": b"OggS"})()
+W.find_ffmpeg = lambda: "/x/ffmpeg"
+W._mic_closing = lambda: True; t0 = time.monotonic(); kind1 = W.encode_opus(spoken[:16000])[1]; waited = time.monotonic() - t0
+W._mic_closing = lambda: False; kind2 = W.encode_opus(spoken[:16000])[1]
+check("cloud engine: its compressor is not started while the microphone closes (plain sound goes instead)", kind1 == "clip.wav" and 0.25 < waited < 0.6 and kind2 == "clip.ogg" and ran == ["/x/ffmpeg"], (kind1, round(waited, 2), kind2, ran))
+sp.run, W.find_ffmpeg, W._mic_closing = real_run, real_ff, real_closing
+import parakeet as PK
+said = []; pk = PK.Parakeet(Path("/nowhere/model.bin"), log=lambda m: said.append(m)); pk._test_phrase = lambda voice: said.append("say") or None
+pk.mic_free = lambda: False; r1 = pk._times_work(); later = pk._timer is not None; pk._timer.cancel()
+check("speech engine's own test phrase: not made while someone is dictating, tried again later", r1 is False and later and "say" not in said and any("dictating" in m for m in said), said)
+r = W.Recorder(); done = threading.Event(); r.closing = done
+check("microphone: 'closing' is told apart from 'free'", r.closing_now() and not r.free() and (done.set() or True) and not r.closing_now() and r.free())
+
 print("\nALL PASS" if ok else "\nSOME FAILED")

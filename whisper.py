@@ -352,10 +352,25 @@ def wav_bytes(samples: np.ndarray, rate: int = TARGET_SAMPLE_RATE) -> bytes:
     return buf.getvalue()
 
 
+_mic_closing = None  # set by the app: is a microphone being closed right now?
+
+
+def mic_settled(wait: float) -> bool:
+    """Starting a program while macOS closes the microphone has stalled that close for 5 s
+    (measured). True as soon as no microphone is closing; False if one still is after `wait` s."""
+    end = time.monotonic() + wait
+    while _mic_closing is not None and _mic_closing():
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
 def encode_opus(samples: np.ndarray, rate: int = TARGET_SAMPLE_RATE) -> tuple[bytes, str, str]:
-    """Compress float32 mono PCM to 16 kbps Ogg/Opus (~16x smaller than WAV)."""
+    """Compress float32 mono PCM to 16 kbps Ogg/Opus (~16x smaller than WAV). The compressor is a
+    program of its own, so it waits for a closing microphone; if that takes long, plain WAV goes."""
     ffmpeg = find_ffmpeg()
-    if ffmpeg:
+    if ffmpeg and mic_settled(0.3):
         try:
             raw = np.ascontiguousarray(samples, dtype="<f4").tobytes()
             proc = subprocess.run(
@@ -1048,6 +1063,7 @@ class Engines:
         self.parakeet = None
         self.scribe: Scribe | None = None
         self.whisper = Whisper(cfg)
+        self.mic_free = None  # set by the app: is no microphone open or closing?
         self._scribe_off_until = 0.0
 
     def start(self) -> None:
@@ -1060,6 +1076,7 @@ class Engines:
             p = p if p.is_absolute() else ROOT / p
             if p.exists():
                 engine = Parakeet(p, threads=int(self.cfg["model"].get("threads") or 4), use_gpu=True, log=log)
+                engine.mic_free = self.mic_free
                 if engine.start():
                     self.parakeet = engine
             else:
@@ -1074,6 +1091,9 @@ class Engines:
         # Only keep whisper-server in RAM if neither Parakeet nor Scribe is active.
         if self.parakeet is None and self.scribe is None and self.cfg["model"].get("keep_loaded", True):
             log("loading local Whisper…")
+            end = time.monotonic() + 30  # (a program: not while someone is dictating)
+            while self.mic_free is not None and not self.mic_free() and time.monotonic() < end:
+                time.sleep(0.05)
             self.whisper.start_server()
 
     def stop(self) -> None:
@@ -1619,7 +1639,10 @@ class Recorder:
 
     def free(self) -> bool:
         """No microphone open, and none still closing."""
-        return self.stream is None and (self.closing is None or self.closing.is_set())
+        return self.stream is None and not self.closing_now()
+
+    def closing_now(self) -> bool:
+        return self.closing is not None and not self.closing.is_set()
 
     def _open(self) -> None:
         self.chunks = []
@@ -1703,6 +1726,9 @@ class WhisperApp:
         self.cfg = cfg
         self.engines = Engines(cfg)
         self.recorder = Recorder()
+        self.engines.mic_free = self.recorder.free
+        global _mic_closing
+        _mic_closing = self.recorder.closing_now
         self.commands: queue.Queue[tuple[str, float]] = queue.Queue()
         self._wake = threading.Event()  # ends the watchdog's long wait while nothing is going on
         self.state = IDLE
@@ -1770,6 +1796,7 @@ class WhisperApp:
         self._watch_signals()
         self._loading = True
         self._leftovers = self.pending.leftovers()  # before the first key press: only an earlier run's
+        self.commit = current_commit()              # (a program: also before the first key press)
         self.thread.start()
         play(self.cfg, "")  # get the sound helper ready now, not in the middle of the first take
 
@@ -1821,10 +1848,7 @@ class WhisperApp:
         the grammar fixer (up to a minute and a half on a Mac that runs it itself) joins when it
         is ready, and until then text is typed as heard."""
         try:
-            self._when_mic_free()
-            self.commit = current_commit()
             log(f"Whisper {VERSION}" + (f" ({self.commit})" if self.commit else ""))
-            self._when_mic_free()
             self.engines.start()
             log(f"speech to text: {self.engines.active_engine_name()} (language={self.engines.language})")
             self._loading = False
@@ -1839,12 +1863,6 @@ class WhisperApp:
         except BaseException as exc:  # noqa: BLE001 - a start that fails must end the program, not leave half of one
             log(f"could not start: {exc!r}")
             self._force_exit(0, 1)
-
-    def _when_mic_free(self, limit: float = 30.0) -> None:
-        """Before starting another program: wait until no microphone is open or closing (see play)."""
-        end = time.monotonic() + limit
-        while not self.recorder.free() and time.monotonic() < end and not self._stopping:
-            time.sleep(0.05)
 
     def _load_fixer(self) -> None:
         """Load the grammar fixer if it is wanted and not there yet. One at a time: the menu's
