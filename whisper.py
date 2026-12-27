@@ -1892,7 +1892,7 @@ class WhisperApp:
         self.stats = store.Stats()
         self._levels = None  # how loud real dictations are, per kind of microphone (read when first needed)
         self._in_flight: set = set()        # safety copies of the takes being worked on right now
-        self._icon_state = ""               # the menu-bar icon as last seen: shown, hidden or unseen
+        self._icon_state = ""               # the menu-bar icon as last seen: in (its place) or hidden
         self._ending = threading.Lock()     # held from a take's microphone stop to its safety copy
         self.pending = store.Pending()
         self.processor = threading.Thread(target=self._processor, daemon=True)
@@ -2480,9 +2480,9 @@ class WhisperApp:
             open_settings(pane)
 
     def _icon_check(self) -> None:
-        """Say in the log whether the menu-bar microphone can be seen, whenever that changes: macOS
-        hides an icon that finds no room beside the notch without a word. Asked at the start and
-        after every take (someone is at the Mac then, and no app in full screen is likely)."""
+        """Say in the log whether the menu-bar microphone has its place, whenever that changes: macOS
+        hides an icon that finds no room right of the notch without a word. Asked at the start and
+        after every take (other icons come and go while Whisper runs)."""
         ui, menu = getattr(self, "ui", None), self.menu
         if ui is None or menu is None or not hasattr(menu, "where"):
             return

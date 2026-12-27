@@ -766,21 +766,26 @@ class MenuBar:
 
     def where(self) -> str:
         """Where the microphone sits in the menu bar, in words for the log (main thread). macOS
-        gives an icon that finds no room beside the notch no place at all, and tells nobody.
-        The first word is the answer: shown, hidden or unseen."""
+        gives an icon that finds no room right of the notch no place there, and tells nobody.
+        The first word is the answer: "in" (its place) or "hidden"."""
         try:
             window = self.item.button().window()
             if window is None:
                 return "hidden: it has no place in the menu bar"
             frame, screen = window.frame(), window.screen()
-            seen = bool(window.occlusionState() & AppKit.NSWindowOcclusionStateVisible)
-            facts = f"at x {frame.origin.x:.0f}, {frame.size.width:.0f} wide, " + (
-                f"on a screen {screen.frame().size.width:.0f} wide" if screen is not None else "on no screen")
             if screen is None:
-                return f"hidden: macOS found no room for it in the menu bar ({facts})"
-            if not seen:
-                return f"unseen right now: no room in the menu bar, or an app in full screen covers the bar ({facts})"
-            return f"shown ({facts})"
+                return f"hidden: macOS found no room for it in the menu bar (at x {frame.origin.x:.0f}, on no screen)"
+            whole = screen.frame()
+            x = frame.origin.x - whole.origin.x
+            facts = f"at x {x:.0f}, {frame.size.width:.0f} wide, on a screen {whole.size.width:.0f} wide"
+            if notch_of(screen) is not None:
+                ends = whole.size.width - screen.auxiliaryTopRightArea().size.width
+                facts += f" whose notch ends at x {ends:.0f}"
+                if x < ends:
+                    return f"hidden: too many icons, macOS found no room for it right of the notch ({facts})"
+            if not window.occlusionState() & AppKit.NSWindowOcclusionStateVisible:
+                return f"in its place, though the menu bar is covered right now, as by an app in full screen ({facts})"
+            return f"in its place ({facts})"
         except Exception as exc:  # noqa: BLE001
             return f"somewhere unknown ({type(exc).__name__})"
 
