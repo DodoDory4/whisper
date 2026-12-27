@@ -146,6 +146,20 @@ class Pending:
             except OSError:
                 pass
 
+    def clear(self, keep=()) -> None:
+        """Forget every take kept here, except the ones in `keep` (being worked on right now)."""
+        try:
+            files = list(self.folder.glob("*.npy"))
+        except OSError:
+            return
+        keep = {Path(p) for p in keep if p is not None}
+        for f in files:
+            if f not in keep:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+
     def leftovers(self) -> list[Path]:
         """Takes an earlier run did not finish, oldest first. Thrown away here: a take that was
         being tried when Whisper last died (it may be what killed it), takes over `days` old, and

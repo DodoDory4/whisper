@@ -14,7 +14,7 @@ import whisper as W
 SR = 16000
 logs = []
 W.log = lambda m: logs.append(m)
-real_play = W.play
+real_play, real_notify, real_open_settings = W.play, W.notify, W.open_settings
 W.play = lambda cfg, snd: logs.append(f"<sound {snd.split('/')[-1]}>")
 W.notify = lambda *a, **k: logs.append(f"<notify {a[0]}>")
 W.open_settings = lambda pane: logs.append(f"<settings {pane}>")
@@ -611,6 +611,21 @@ except Exception as exc: err = exc
 check("sounds: helper unusable -> played the old way, no error", err is None and played_now().count("/x/Basso.aiff") == 1, err)
 live_helper.stdin.close(); live_helper.wait(timeout=3)
 check("sounds: helper ends when Whisper does", live_helper.poll() is not None)
+# notifications and settings panes are started by the same waiting helper, never by Whisper itself
+for name in ("osascript", "open"):
+    with open(os.path.join(box, name), "w") as fh: fh.write(f'#!/bin/sh\nprintf "%s|" "{name}" "$@" >> "{played}.side"; echo >> "{played}.side"\n')
+    os.chmod(os.path.join(box, name), 0o755)
+W._player = None; ready = W.helper(); waiting = W._player
+real_notify('Say "hi"', "It's a\nmessage; $(rm -rf x) `y`"); real_open_settings("microphone"); time.sleep(0.5)
+side = open(played + ".side").read().splitlines() if os.path.exists(played + ".side") else []
+check("notification and settings pane: started by the waiting helper, quotes and all, nothing run as a command",
+      ready and W._player is waiting and kids(waiting.pid) == []
+      and any(l.startswith("osascript|-e|on run argv|") and l.endswith("|It's a message; $(rm -rf x) `y`|Say \"hi\"|") for l in side)
+      and any(l.startswith("open|x-apple.systempreferences:") and "Privacy_Microphone" in l for l in side), side)
+waiting.stdin.close(); waiting.wait(timeout=3); W._player = Broken(); os.environ["PATH"] = "/nonexistent"
+try: real_notify("Whisper restarting", "the Mac has no room for one more program"); real_open_settings("microphone"); err = None
+except Exception as exc: err = exc
+check("notification: never an error, whatever the Mac is short of", err is None, err)
 os.environ["PATH"] = old_path; W._player = None
 
 # 14. history and numbers kept on the Mac
@@ -793,6 +808,30 @@ lc.idle = lambda: True; time.sleep(0.4)
 check("local fixer: started once the microphone is closed", starts == [1], starts)
 lc.stop(); lc._revived_at = -1e9; starts.clear(); lc.fix("x"); time.sleep(0.3)
 check("local fixer: never started again after Whisper began to quit", starts == [])
+class FakeServer:
+    def __init__(self, *a, **k): made.append(self); self.dead = False
+    def poll(self): return 0 if self.dead else None
+    def terminate(self): self.dead = True
+    def wait(self, timeout=None): return 0
+    def kill(self): self.dead = True
+made = []; real_which, real_popen, real_run2 = C.shutil.which, C.subprocess.Popen, C.subprocess.run
+import types
+C.shutil.which = lambda name: "/bin/llama-server"; C.subprocess.Popen = FakeServer
+C.subprocess.run = lambda *a, **k: types.SimpleNamespace(stdout="", returncode=0)
+model = Path(tempfile.mkdtemp()) / "model.gguf"; model.write_bytes(b"x")
+lc2 = C.Cleaner(model, lambda m: logs.append(m)); lc2._stop_leftovers = lambda: None; got = []
+loader = threading.Thread(target=lambda: got.append(lc2.start()), daemon=True); loader.start(); time.sleep(0.4); lc2.stop(); loader.join(3)
+check("fixer: Whisper quit while its server was loading -> no error, the server is stopped", got == [False] and len(made) == 1 and made[0].dead, (got, len(made)))
+lc3 = C.Cleaner(model, lambda m: logs.append(m)); lc3._stop_leftovers = lambda: None; made.clear()
+both = [threading.Thread(target=lc3.start, daemon=True) for _ in range(2)]
+for t in both: t.start()
+time.sleep(0.5); lc3.stop()
+for t in both: t.join(3)
+check("fixer: two starts at once make one server, and none is left behind", len(made) == 1 and made[0].dead, len(made))
+lc4 = C.Cleaner(model, lambda m: logs.append(m)); calls = []; lc4.start = lambda: calls.append(1) or False; lc4.idle = lambda: False
+lc4.fix("x"); time.sleep(0.2); lc4._revived_at = -1e9; lc4.fix("x"); time.sleep(0.2); lc4.idle = lambda: True; time.sleep(0.4)
+check("fixer: one restart at a time, however long a dictation keeps the first one waiting", calls == [1], calls)
+C.shutil.which, C.subprocess.Popen, C.subprocess.run = real_which, real_popen, real_run2
 check("API errors are logged by kind only", C._error_kind({"error": {"type": "rate limit", "message": "secret words here"}}) == "rate_limit" and C._error_kind("x") == "" and C._error_kind({"error": "boom"}) == "")
 
 # 17. the menu bar's choices, the microphone list, the watchdog's long wait, the tidy end
@@ -852,6 +891,20 @@ check("microphones: it is once that one is closed", fsd.resets == 3 and names ==
 r.start(); check("take: the picked microphone is gone, so the one macOS uses", fsd.opened[-1]["device"] is None and r.device == "Built-in", fsd.opened[-1]); r.stop()
 W.audio_devices = lambda: None; r2 = W.Recorder(); r2.microphones(); r2.start(); r2.stop()
 check("sound devices unknown: PortAudio never restarted for it", fsd.resets == 3, fsd.resets)
+# a microphone's first sound can arrive before its start() returns
+class EarlySD(FakeSD):
+    def InputStream(self, **kw):
+        outer = self
+        class Stream:
+            def start(self):
+                outer.free_meanwhile = rec3.free()
+                for _ in range(4): kw["callback"](np.full((480, 1), 0.01, np.float32), 480, None, None)
+            def stop(self): pass
+            def close(self): pass
+        return Stream()
+W.sd = EarlySD(); rec3 = W.Recorder(); rec3.start(); early = rec3.stop(); time.sleep(0.05)
+check("take: sound that arrives while the microphone is still starting is taken at its real rate", abs(early.size - 4 * 160) <= 8 and rec3.rate == 48000, early.size)
+check("microphone: one that is being opened is not 'free' (no program is started then)", W.sd.free_meanwhile is False and rec3.free())
 W.sd, W.audio_devices = realsd, real_devices
 check("sound devices: unknown off a Mac, without an error", W.audio_devices() is None)
 
@@ -916,10 +969,17 @@ class Feed:
             self.rec._callback(block.reshape(-1, 1), 480, None, self.flag); time.sleep(0.01)
     def stop(self): self.running = False
     def close(self): pass
-def end_take(voice_for, flag=None):
+class BlockFeed(Feed):
+    """A Bluetooth microphone: its sound comes in blocks of 0.1 s."""
+    def run(self):
+        n = 0
+        while self.running:
+            t = (n + np.arange(4800)) / 48000; n += 4800
+            self.rec._callback((0.08 * np.sin(2 * np.pi * 200 * t)).astype(np.float32).reshape(-1, 1), 4800, None, self.flag); time.sleep(0.1)
+def end_take(voice_for, flag=None, feed=Feed):
     app = W.WhisperApp(W.merge(cfg, {"hotkey": {"min_seconds": 0.3}})); app.hud = Hud(); app.cleaner = None
     got = []; app.recorder.on_chunk = lambda pcm: got.append(pcm.size)
-    Feed(app.recorder, voice_for, flag); app.state = W.RECORDING; app.pressed_at = time.monotonic()
+    feed(app.recorder, voice_for, flag); app.state = W.RECORDING; app.pressed_at = time.monotonic()
     time.sleep(0.5); logs.clear(); t0 = time.monotonic(); app._end(t0); dt = time.monotonic() - t0
     job = app.jobs.get_nowait()
     return app, dt, job, got
@@ -930,6 +990,8 @@ app, dt, job, got = end_take(0.62)
 check("end of a take: let go in the middle of a word, so it listens until the voice stops", 0.15 < dt < 0.29 and job[1].size > 0.62 * 16000, (round(dt, 3), job[1].size))
 app, dt, job, got = end_take(9.0)
 check("end of a take: a voice that goes on is not waited for longer than the limit", W.TAIL_MAX_S <= dt < W.TAIL_MAX_S + 0.12, round(dt, 3))
+app, dt, job, got = end_take(9.0, feed=BlockFeed)
+check("end of a take: a voice that goes on is heard as one on a microphone with large blocks too", W.TAIL_MAX_S - 0.03 <= dt < W.TAIL_MAX_S + 0.15, round(dt, 3))
 app, dt, job, got = end_take(0.25, flag="input overflow")
 check("recorder: sound the audio system dropped is counted", job[6]["glitches"] >= 40 and job[6]["lost"] is False, job[6])
 app.engines = engines(hello); logs.clear(); typed.clear(); W.paste_text = lambda t, c: typed.append(t); W.can_type = lambda: True
@@ -963,6 +1025,25 @@ e = W.Engines(cfg); e.parakeet = Broken(); e.scribe = None; e.whisper = type("No
 try: e.listen(spoken, "auto"); raised = False
 except RuntimeError as exc: raised = "no speech engine worked" in str(exc)
 check("no engine worked: that is an error, not 'nothing was said'", raised)
+e0 = W.Engines(cfg); e0.parakeet = None; e0.scribe = None; e0.whisper = type("NoW", (), {"available": lambda self: False})()
+try: e0.listen(spoken, "auto"); raised = False
+except RuntimeError as exc: raised = "no speech engine" in str(exc)
+check("no engine at all: an error too, not 'nothing was said'", raised)
+for f in pend.glob("*"): f.unlink()
+app = fresh_app(); app.engines = e0; left = [app.pending.save(spoken, "en") for _ in range(3) if not time.sleep(0.003)]; logs.clear()
+for path in app.pending.leftovers(): app._recover([path])
+check("no engine at all: takes left over from an earlier run stay for the next start", len(list(pend.glob("*.npy"))) == 3 and not list(pend.glob("*-retry*")), [f.name for f in pend.glob("*")])
+for f in pend.glob("*"): f.unlink()
+class Piecewise:
+    def __init__(self): self.n = 0
+    def transcribe_timed(self, audio):
+        self.n += 1
+        if self.n == 2: raise RuntimeError("metal error")
+        return "Words of this piece.", [(0.5, 20.0)]
+long_take = np.concatenate([np.concatenate((voice(24.0), noise(1.0))) for _ in range(3)])
+e3 = W.Engines(cfg); e3.parakeet = Piecewise(); e3.scribe = None; e3.whisper = type("NoW", (), {"available": lambda self: False})(); logs.clear()
+text, done = e3.listen(long_take, "en")
+check("long take: a piece no engine could read costs only itself", text.count("Words of this piece.") == 2 and done is False and any("1 of 3 pieces" in l for l in logs), (text, done, list(logs)))
 for f in pend.glob("*"): f.unlink()
 app = fresh_app(); app.engines = e; kept = app.pending.save(spoken, "en"); logs.clear()
 app.jobs.put(("take", spoken, 48000, None, "auto", kept, {})); app.processor.start(); time.sleep(0.5)
@@ -987,6 +1068,21 @@ for how in ("cleanup", "restart"):
     files = list(pend.glob("*.npy"))
     check(f"{how} in the middle of a take: what was said is kept for the next start", len(files) == 1 and files[0].stem.endswith("-nl") and app.recorder.stopped == 1 and any("kept for the next start" in l for l in logs), (files, logs))
     for f in files: f.unlink()
+def no_room(*a, **k): raise OSError("no room for one more program")
+kept_notify = W.notify; W.notify = no_room
+app = fresh_app(); app.recorder = MidRec(); app.state = W.RECORDING; app.engines = Eng(); app.engines.language = "en"; ends = []; app._force_exit = lambda d, c: ends.append(c)
+app._restart("test"); W.notify = kept_notify; files = list(pend.glob("*.npy"))
+check("restart when even the notification fails: the take is kept first, and Whisper still restarts", len(files) == 1 and ends == [3], (files, ends))
+for f in files: f.unlink()
+# Quit in the very moment a take ends: it waits for that take's safety copy
+class LastMoment(MidRec):
+    def stop(self, wait=True): time.sleep(0.15); return MidRec.stop(self, wait)
+app = fresh_app(hotkey={"min_seconds": 0.3}); app.recorder = LastMoment(); app.recorder.voiced = lambda within: False; app.recorder.glitches = 0
+app.state = W.RECORDING; app.pressed_at = time.monotonic() - 2.0; app.engines = Eng(); app.engines.language = "en"
+ender = threading.Thread(target=app._end, args=(time.monotonic(),)); ender.start(); time.sleep(0.05); t0 = time.monotonic(); app._save_open_take(); waited = time.monotonic() - t0; ender.join()
+files = list(pend.glob("*.npy"))
+check("quit in the last moment of a take: it waits for the safety copy, and there is exactly one", len(files) == 1 and 0.05 < waited < 0.6 and app.recorder.stopped == 1, (files, round(waited, 3), app.recorder.stopped))
+for f in files: f.unlink()
 # a microphone that never opens
 app = fresh_app(); app.tap = None; restarts = []; app._restart = lambda why: restarts.append(why)
 app._starting = True; app._starting_since = time.monotonic() - W.MIC_OPEN_MAX_S - 1
@@ -1033,20 +1129,43 @@ safe_lines = [
     "12-25 10:00:09 [whisper] cleanup rejected (12 words in, 3 out)",
 ]
 before = "\n".join(old_lines + safe_lines) + "\n"; old_log.write_text(before)
-n = W.scrub_log(old_log); after = old_log.read_text(); again = W.scrub_log(old_log)
+n, reached = W.scrub_log(old_log); after = old_log.read_text(); again, _ = W.scrub_log(old_log)
 check("old log: what was dictated is gone, line for line, and the file keeps its size", n == len(old_lines) and len(after.encode()) == len(before.encode())
       and not any(w in after for w in ("yesterday", "Older line", "nederlandse", "Something else", "Another thing", "Thank you", "  ok"))
       and "(stt 0.74 + fix 0.33)  6 words" in after and "[3 chunks] [some speech may be missing]  6 words" in after and again == 0
       and "ignored noise (2 words     )" in after, (n, again, after))
-check("old log: every line that held no dictation is untouched", all(l in after.splitlines() for l in safe_lines))
+check("old log: every line that held no dictation is untouched", all(l in after.splitlines() for l in safe_lines) and reached == len(before.encode()), reached)
+# a dictation of several lines; an error report under a dictation; an older version that ran in between
+more = ["12-26 09:00:00 [whisper] 2.00s (stt 0.50 + fix 1.50)  Shopping list:", "- eggs for mum", "and the secret plan", "",
+        "12-26 09:00:05 [whisper] listening…", "not text: a line under a line without text stays",
+        "12-26 09:00:06 [whisper] heard: one more thing", "Traceback (most recent call last):", '  File "whisper.py", line 1, in run', "    code()", "ValueError: kept as it is"]
+with open(old_log, "a") as fh: fh.write("\n".join(more) + "\nhalf a line still being writ")
+size = old_log.stat().st_size; n2, reached2 = W.scrub_log(old_log, reached); after = old_log.read_text()
+check("old log: the further lines of a dictation are blanked too, an error report and other lines are not", n2 == 4 and old_log.stat().st_size == size
+      and not any(w in after for w in ("Shopping", "eggs", "secret plan", "one more thing"))
+      and all(l in after.splitlines() for l in ("not text: a line under a line without text stays", "Traceback (most recent call last):", "    code()", "ValueError: kept as it is"))
+      and after.endswith("half a line still being writ") and reached2 == size - len("half a line still being writ"), (n2, reached2, size, after[-420:]))
+check("old log: only what is new since the last time is looked at", W.scrub_log(old_log, reached2) == (0, reached2) and W.scrub_log(old_log, size + 999)[1] == reached2)
 real_clips = W.CLIPS_DIR; W.CLIPS_DIR = Path(tempfile.mkdtemp())
 (W.CLIPS_DIR / "20261225-100000.json").write_text('{"text": "what I said", "language": "en"}'); (W.CLIPS_DIR / "20261225-100000-raw.wav").write_bytes(b"x")
-real_home = Path.home; Path.home = staticmethod(lambda: old_log.parent.parent); W.save_state(scrubbed=False); logs.clear(); W.scrub_old_text()
+(W.CLIPS_DIR / "20261225-100001.json").write_text('{"text": "damaged, cut off he'); (W.CLIPS_DIR / "20261225-100002.json").write_text('{"text": "the one after the damaged one"}')
+home = Path(tempfile.mkdtemp()); (home / "Library" / "Logs").mkdir(parents=True); home_log = home / "Library" / "Logs" / "whisper.log"
+home_log.write_text("12-25 10:00:01 [whisper] heard: first run of an old version\n")
+real_home = Path.home; Path.home = staticmethod(lambda: home); W.save_state(scrubbed=True); logs.clear(); W.scrub_old_text()
 note = __import__("json").loads((W.CLIPS_DIR / "20261225-100000.json").read_text())
-check("old notes beside recordings: the text becomes a word count; done once", note == {"language": "en", "words": 3} and W.load_state()["scrubbed"] is True and any("1 notes" in l for l in logs), (note, logs))
+check("old notes beside recordings: the text becomes a word count, also after a damaged note", note == {"language": "en", "words": 3}
+      and not (W.CLIPS_DIR / "20261225-100001.json").exists() and "damaged" not in (W.CLIPS_DIR / "20261225-100002.json").read_text()
+      and any("1 log lines, 3 notes" in l for l in logs) and "first run" not in home_log.read_text(), (note, logs))
+with open(home_log, "a") as fh: fh.write("12-27 10:00:01 [whisper] heard: an older version ran again and wrote this\n")
+logs.clear(); W.scrub_old_text(); first = list(logs); logs.clear(); W.scrub_old_text()
+check("old text: looked for again at every start, so a step back to an older version leaves nothing behind", any("1 log lines, 0 notes" in l for l in first) and not logs
+      and "wrote this" not in home_log.read_text() and W.load_state()["scrubbed_to"][str(home_log)] == home_log.stat().st_size, (first, logs))
 Path.home = real_home
-app = fresh_app(); app.history.add("Something to forget."); app.clear_history()
-check("clear recent dictations: the texts and the recordings beside them are gone", app.history.items() == [] and list(W.CLIPS_DIR.iterdir()) == [])
+app = fresh_app(); app.history.add("Something to forget."); unread = app.pending.save(spoken, "en"); working = app.pending.save(spoken, "nl"); app._in_flight.add(working)
+app.clear_history()
+check("clear recent dictations: the texts and the recordings beside them are gone, and takes that could not be read", app.history.items() == [] and list(W.CLIPS_DIR.iterdir()) == []
+      and not unread.exists() and working.exists(), (unread.exists(), working.exists()))
+app.pending.done(working)
 clips = []; real_keep = W.keep_clip; W.keep_clip = lambda *a, **k: clips.append(1)
 app = fresh_app(); app.engines = engines(hello); app._process(spoken, 48000, None, "en"); time.sleep(0.1); n1 = len(clips)
 app.history.enabled = False; app.engines = engines(hello); app._process(spoken, 48000, None, "en"); time.sleep(0.1)

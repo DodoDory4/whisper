@@ -170,47 +170,60 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     return cfg
 
 
-_player = None  # a waiting shell that starts afplay for us
+_player = None  # a waiting shell that starts our small programs for us: sounds, notifications, a settings pane
 _player_lock = threading.Lock()
+_HELPER = r"""while IFS= read -r kind && IFS= read -r a && IFS= read -r b; do
+  case "$kind" in
+    play) (afplay "$a" </dev/null >/dev/null 2>&1 &) ;;
+    note) (osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' "$a" "$b" </dev/null >/dev/null 2>&1 &) ;;
+    open) (open "$a" </dev/null >/dev/null 2>&1 &) ;;
+  esac
+done"""
 
 
-def play(cfg: dict, sound: str) -> None:
-    """Play a sound; "" only gets the helper ready. The sound is started by a helper that is
-    already waiting, never by this program: starting a program holds up all our threads for
+def helper(kind: str = "", a: str = "", b: str = "") -> bool:
+    """Have the waiting helper start a small program: play a sound, show a notification, open a
+    settings pane. No kind: only get the helper ready. The program is started by a shell that is
+    already waiting, never by Whisper itself: starting a program holds up all our threads for
     some 6 ms (measured), the microphone's audio thread too. That cost a bit of every recording,
     and when it hit the moment the microphone was stopping, macOS stalled the stop for 5 s.
-    Never raises: a sound must not break a take."""
+    Never raises; False when the helper could not be asked."""
     global _player
-    if not cfg["ui"]["sounds"]:
-        return
     with _player_lock:
         try:
             if _player is None or _player.poll() is not None:
-                _player = subprocess.Popen(
-                    ["/bin/sh", "-c", 'while IFS= read -r f; do (afplay "$f" </dev/null >/dev/null 2>&1 &); done'],
-                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-            if sound:
-                os.write(_player.stdin.fileno(), (sound + "\n").encode())
+                _player = subprocess.Popen(["/bin/sh", "-c", _HELPER], stdin=subprocess.PIPE,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if kind:
+                lines = "".join(str(x).replace("\n", " ").replace("\r", " ") + "\n" for x in (kind, a, b))
+                os.write(_player.stdin.fileno(), lines.encode())
+            return True
         except Exception:  # noqa: BLE001
             _player = None
-            try:
-                if sound:
-                    subprocess.Popen(["afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:  # noqa: BLE001
-                pass
+            return False
+
+
+def play(cfg: dict, sound: str) -> None:
+    """Play a sound; "" only gets the helper ready. Never raises: a sound must not break a take."""
+    if not cfg["ui"]["sounds"]:
+        return
+    if not helper("play" if sound else "", sound) and sound:
+        try:
+            subprocess.Popen(["afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def notify(title: str, message: str, cfg: dict | None = None) -> None:
+    """A macOS notification. Never raises: it is often the last thing said before a restart."""
     if cfg is not None and not cfg["ui"]["notifications"]:
         return
-    safe_title = title.replace('"', "'")
-    safe_message = message.replace('"', "'")
-    subprocess.Popen(
-        ["osascript", "-e", f'display notification "{safe_message}" with title "{safe_title}"'],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        if not helper("note", message, title):
+            subprocess.Popen(["osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+                              "-e", "end run", message, title], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def open_settings(pane: str) -> None:
@@ -219,7 +232,11 @@ def open_settings(pane: str) -> None:
         "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         "input": "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
     }
-    subprocess.run(["open", urls[pane]], check=False)
+    try:
+        if not helper("open", urls[pane]):
+            subprocess.run(["open", urls[pane]], check=False)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def find_whisper_cli() -> str | None:
@@ -352,12 +369,13 @@ def wav_bytes(samples: np.ndarray, rate: int = TARGET_SAMPLE_RATE) -> bytes:
     return buf.getvalue()
 
 
-_mic_closing = None  # set by the app: is a microphone being closed right now?
+_mic_closing = None  # set by the app: is a microphone open, being opened or being closed right now?
 
 
 def mic_settled(wait: float) -> bool:
     """Starting a program while macOS closes the microphone has stalled that close for 5 s
-    (measured). True as soon as no microphone is closing; False if one still is after `wait` s."""
+    (measured), and while one is open it costs a bit of the recording. True as soon as no
+    microphone is in use; False if one still is after `wait` s."""
     end = time.monotonic() + wait
     while _mic_closing is not None and _mic_closing():
         if time.monotonic() >= end:
@@ -693,10 +711,14 @@ def keep_clip(sent_audio: np.ndarray | None, raw_audio: np.ndarray, mic_rate: in
 
 def clear_clips() -> None:
     try:
-        for f in CLIPS_DIR.iterdir():
-            f.unlink()
+        found = list(CLIPS_DIR.iterdir())
     except OSError:
-        pass
+        return
+    for f in found:  # (each on its own: one that cannot be removed must not save the others)
+        try:
+            f.unlink()
+        except OSError:
+            pass
 
 
 _SCRUBBED = re.compile(rb"^(\d+ words)?\s*$")
@@ -709,52 +731,88 @@ _OLD_TEXT = (  # log lines of versions before 3 that held what was dictated: (wh
 )
 
 
-def scrub_log(path: Path) -> int:
+_LOG_LINE = re.compile(rb"^(?:\d\d-\d\d \d\d:\d\d:\d\d )?\[(?:whisper|murmur)\] ")
+_MACHINE = re.compile(rb"^(ggml_|load_backend|whisper_|llama_|objc\[|Traceback |  File \")")
+
+
+def scrub_log(path: Path, start: int = 0) -> tuple[int, int]:
     """Take what was dictated out of an old log, in place: each such text is overwritten with its
     word count and spaces of the same length, so the file keeps its size and nothing that is
     being appended meanwhile (or an updater that remembers a position in it) is disturbed.
-    Returns how many lines were changed."""
+    A dictation of several lines went into the log as several lines: those without the log's
+    own beginning, right under a line with text, are more of that text and are blanked too.
+    Looks only at what came after `start` (where it got to last time). Returns (lines changed,
+    how far it got)."""
     changed = 0
     try:
         with open(path, "r+b") as f:
-            at = 0
-            for line in f.read().split(b"\n"):
-                for before, fine in _OLD_TEXT:
-                    m = before.match(line)
-                    if m is None:
-                        continue
-                    text = m.group(2)
-                    if not _SCRUBBED.match(text) and not (fine is not None and fine.match(text)):
-                        words = f"{len(text.split())} words".encode()
-                        f.seek(at + len(m.group(1)))
-                        f.write(words.ljust(len(text)) if len(words) <= len(text) else b" " * len(text))
-                        changed += 1
-                    break
+            if start > f.seek(0, 2):
+                start = 0  # the log was started afresh since
+            f.seek(start)
+            data = f.read()
+            data = data[: data.rfind(b"\n") + 1]  # whole lines only: the last one may still be being written
+            at, more = start, False  # more: the line above held dictated text
+            for line in data.split(b"\n")[:-1]:
+                if _LOG_LINE.match(line):
+                    more = False
+                    for before, fine in _OLD_TEXT:
+                        m = before.match(line)
+                        if m is None:
+                            continue
+                        text = m.group(2)
+                        if fine is None or not fine.match(text):
+                            more = True
+                            if not _SCRUBBED.match(text):
+                                words = f"{len(text.split())} words".encode()
+                                f.seek(at + len(m.group(1)))
+                                f.write(words.ljust(len(text)) if len(words) <= len(text) else b" " * len(text))
+                                changed += 1
+                        break
+                elif _MACHINE.match(line):
+                    more = False  # a library's own lines, or an error report: not what was said
+                elif more and line.strip():
+                    f.seek(at)
+                    f.write(b" " * len(line))
+                    changed += 1
                 at += len(line) + 1
+            return changed, start + len(data)
     except OSError:
-        pass
-    return changed
+        return changed, start
 
 
 def scrub_old_text() -> None:
-    """Once after the update to version 3: remove what earlier versions wrote down of the
-    dictations (log lines, and the text kept beside each recording)."""
-    if load_state().get("scrubbed"):
-        return
+    """Remove what versions before 3 wrote down of the dictations: log lines, and the text kept
+    beside each recording. At every start, and only what is new since the last time: an older
+    version that ran in between (a step back, then forward again) has written text again."""
+    state = load_state()
+    done = state.get("scrubbed_to") if isinstance(state.get("scrubbed_to"), dict) else {}
     logs = [Path.home() / "Library" / "Logs" / name for name in ("whisper.log", "murmur.log")]
     logs += [ROOT / name for name in ("whisper.log", "murmur.log")]
-    lines = sum(scrub_log(p) for p in logs if p.exists())
+    lines, reached = 0, {}
+    for p in logs:
+        if p.exists():
+            n, reached[str(p)] = scrub_log(p, int(done.get(str(p), 0)))
+            lines += n
     notes = 0
     try:
-        for p in CLIPS_DIR.glob("*.json"):
+        found = list(CLIPS_DIR.glob("*.json"))
+    except OSError:
+        found = []
+    for p in found:  # (each on its own: one damaged note must not keep the text in the others)
+        try:
             info = json.loads(p.read_text())
             if "text" in info:
                 info["words"] = len(str(info.pop("text")).split())
                 p.write_text(json.dumps(info))
                 notes += 1
-    except (OSError, ValueError):
-        pass
-    save_state(scrubbed=True)
+        except (OSError, ValueError, AttributeError, TypeError):
+            try:
+                p.unlink()  # unreadable: it may hold text all the same
+                notes += 1
+            except OSError:
+                pass
+    if reached != done:
+        save_state(scrubbed_to=reached)
     if lines or notes:
         log(f"removed dictated text that older versions had written down ({lines} log lines, {notes} notes beside recordings)")
 
@@ -992,6 +1050,7 @@ class Whisper:
                     return self._via_server(wav_path, language)
                 except Exception as exc:  # noqa: BLE001
                     log(f"whisper-server error, using whisper-cli: {exc}")
+            mic_settled(20.0)  # (a program: it waits for a free microphone, but a take must be read in the end)
             cmd = [self.binary, "-m", str(self.model), "-f", str(wav_path), "-l", language, "-nt"] + self.vad_args
             if "--no-prints" in self.flags:
                 cmd.append("-np")
@@ -1221,7 +1280,17 @@ class Engines:
         long = samples.size > LONG_TAKE_S * TARGET_SAMPLE_RATE
         if long and self.parakeet is not None and self.active_engine_name(language or self.language) == "parakeet":
             level = float(np.percentile(frame_rms(samples), 95))  # how loud speech is in this take
-            parts = [self._listen(piece, language, rescue, level) for piece in split_at_pauses(samples)]
+            parts, broken = [], []
+            for piece in split_at_pauses(samples):
+                try:
+                    parts.append(self._listen(piece, language, rescue, level))
+                except Exception as exc:  # noqa: BLE001 - this piece is lost, the others are not
+                    broken.append(exc)
+                    parts.append(("", False))
+            if broken and len(broken) == len(parts):
+                raise broken[0]
+            if broken:
+                log(f"{len(broken)} of {len(parts)} pieces of a long take could not be read; the rest is typed")
             return " ".join(text for text, _ in parts if text), all(done for _, done in parts)
         return self._listen(samples, language, rescue)
 
@@ -1231,6 +1300,7 @@ class Engines:
         order += [cand for cand in ("parakeet", "elevenlabs", "local") if cand not in order]
         complete = True
         failed = []  # engines that broke down (not: heard nothing)
+        asked = 0    # engines that listened, whatever they heard
         for name in order:
             text = ""
             if name == "parakeet" and self.parakeet is not None:
@@ -1240,6 +1310,7 @@ class Engines:
                     log(f"parakeet failed ({exc}); falling back")
                     failed.append(name)
                     continue
+                asked += 1
                 if text:
                     return text, missed < MISS_GAP_S
                 if missed < MISS_EMPTY_S:
@@ -1262,6 +1333,7 @@ class Engines:
                         log(f"ElevenLabs failed ({exc}); falling back")
                         failed.append(name)
                         continue
+                    asked += 1
                 if text or complete:
                     return text, True
             elif name == "local" and self.whisper.available():
@@ -1271,12 +1343,13 @@ class Engines:
                     log(f"local Whisper failed ({exc})")
                     failed.append(name)
                     continue
+                asked += 1
                 if not complete and is_hallucination(text):
                     text = ""  # a stock phrase from the rescue engine is not a rescue
                 if text or complete:
                     return text, True
-        if failed and complete:  # nobody listened at all: that is an error, not silence
-            raise RuntimeError("no speech engine worked (" + ", ".join(failed) + ")")
+        if not asked:  # nobody listened at all: that is an error, not silence (the take is kept)
+            raise RuntimeError("no speech engine worked (" + ", ".join(failed) + ")" if failed else "there is no speech engine")
         return "", complete
 
     def transcribe_samples(self, samples: np.ndarray, language: str | None = None) -> str:
@@ -1555,6 +1628,7 @@ class Recorder:
         self.device = "unknown"        # name of the microphone in use
         self.wanted = ""               # the microphone picked in the menu; "" = the one macOS uses
         self.lock = threading.Lock()   # PortAudio is started afresh, and read for the menu, by one thread at a time
+        self.opening = False           # a microphone is being opened right now (see free)
         self._seen = None              # macOS's sound devices when PortAudio last looked (audio_devices)
         self._listed: tuple[list[str], str] = ([], "")  # the microphones as last shown in the menu
 
@@ -1609,7 +1683,7 @@ class Recorder:
         now = audio_devices()
         if now is None or now == self._seen:
             return
-        if not self.free():
+        if self.stream is not None or self.closing_now():
             return  # a microphone is open or still closing: next time
         sd._terminate()
         sd._initialize()
@@ -1618,6 +1692,13 @@ class Recorder:
         self._seen = now
 
     def start(self) -> None:
+        self.opening = True
+        try:
+            self._start()
+        finally:
+            self.opening = False
+
+    def _start(self) -> None:
         with self.lock:
             if self.stale:
                 self.stale = False
@@ -1673,8 +1754,8 @@ class Recorder:
         return self._listed
 
     def free(self) -> bool:
-        """No microphone open, and none still closing."""
-        return self.stream is None and not self.closing_now()
+        """No microphone open, none being opened, and none still closing: a program may be started."""
+        return self.stream is None and not self.opening and not self.closing_now()
 
     def closing_now(self) -> bool:
         return self.closing is not None and not self.closing.is_set()
@@ -1691,11 +1772,13 @@ class Recorder:
         device = self._device()
         for rate in (48000, 44100, TARGET_SAMPLE_RATE, 32000):
             try:
+                with self.audio_lock:  # the first blocks arrive before start() returns: the rate is known by then
+                    self.rate, self.down, self.chunks = rate, None, []
                 stream = sd.InputStream(
                     device=device, channels=1, samplerate=rate, dtype="float32", callback=self._callback,
                 )
                 stream.start()
-                self.stream, self.rate = stream, rate
+                self.stream = stream
                 return
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{rate}Hz: {exc}")
@@ -1763,7 +1846,7 @@ class WhisperApp:
         self.recorder = Recorder()
         self.engines.mic_free = self.recorder.free
         global _mic_closing
-        _mic_closing = self.recorder.closing_now
+        _mic_closing = lambda: not self.recorder.free()  # noqa: E731
         self.commands: queue.Queue[tuple[str, float]] = queue.Queue()
         self._wake = threading.Event()  # ends the watchdog's long wait while nothing is going on
         self.state = IDLE
@@ -1808,6 +1891,8 @@ class WhisperApp:
         self.history = store.History()
         self.stats = store.Stats()
         self._levels = None  # how loud real dictations are, per kind of microphone (read when first needed)
+        self._in_flight: set = set()        # safety copies of the takes being worked on right now
+        self._ending = threading.Lock()     # held from a take's microphone stop to its safety copy
         self.pending = store.Pending()
         self.processor = threading.Thread(target=self._processor, daemon=True)
         self.watchdog = threading.Thread(target=self._watchdog, daemon=True)
@@ -1834,7 +1919,7 @@ class WhisperApp:
         self._leftovers = self.pending.leftovers()  # before the first key press: only an earlier run's
         self.commit = current_commit()              # (a program: also before the first key press)
         self.thread.start()
-        play(self.cfg, "")  # get the sound helper ready now, not in the middle of the first take
+        helper()  # the helper that starts our sounds and notifications: ready now, not in the middle of the first take
 
         state = load_state()
         self.engines.language = load_language(self.engines.language)
@@ -1890,18 +1975,26 @@ class WhisperApp:
             log(f"speech to text: {self.engines.active_engine_name()} (language={self.engines.language})")
             self._loading = False
             self.processor.start()
-            if self._leftovers:
-                self.jobs.put(("recover", self._leftovers))
-            self._load_fixer()
+            for path in self._leftovers:  # a job each: the time limit on a job is meant for one take
+                self.jobs.put(("recover", [path]))
             log(f"language: {LANGUAGES.get(self.engines.language, self.engines.language)} (switch in the menu bar)")
             ensure_microphone_access()
             threading.Thread(target=scrub_old_text, daemon=True).start()
+            # Said as soon as dictating works: the updater takes this line as "the new version starts".
             log(f"ready — hold {self.trigger.replace('_', ' ').title()} and talk")
             if self.menu is not None:  # macOS hides an icon that finds no room beside the notch, without a word
                 self.ui.on_main(lambda: log(f"menu bar: the microphone icon is {self.menu.where()}"))
         except BaseException as exc:  # noqa: BLE001 - a start that fails must end the program, not leave half of one
+            if self._stopping:
+                return  # Whisper was quit while it was starting: that is no failed start
             log(f"could not start: {exc!r}")
             self._force_exit(0, 1)
+            return
+        try:
+            self._load_fixer()
+        except Exception as exc:  # noqa: BLE001 - without it text is typed as heard: no reason to stop
+            if not self._stopping:
+                log(f"the grammar fixer could not be loaded ({type(exc).__name__}); text is typed as heard")
 
     def _load_fixer(self) -> None:
         """Load the grammar fixer if it is wanted and not there yet. One at a time: the menu's
@@ -2017,6 +2110,7 @@ class WhisperApp:
     def _save_open_take(self) -> None:
         """Whisper is stopping in the middle of a take (Quit, an update, a restart): what was
         said so far is kept, and the next start finishes it (it is then in the menu)."""
+        held = self._ending.acquire(timeout=1.0)  # a take that is just ending gets its safety copy first
         try:
             if self.state == RECORDING and self.recorder.stream is not None:
                 audio = self.recorder.stop(wait=False)
@@ -2024,6 +2118,9 @@ class WhisperApp:
                     log("stopping in the middle of a take; what was said is kept for the next start")
         except Exception as exc:  # noqa: BLE001
             log(f"stopping in the middle of a take, and it could not be kept ({type(exc).__name__}: {exc})")
+        finally:
+            if held:
+                self._ending.release()
 
     def _terminate(self) -> None:
         """macOS is ending the app (logging out, or a Quit from outside)."""
@@ -2038,10 +2135,13 @@ class WhisperApp:
 
     def _restart(self, why: str) -> None:
         log(f"restarting: {why}")
-        if self.hud is not None:
-            self.hud.set(None)
-        notify("Whisper restarting", why, self.cfg)
-        self._save_open_take()
+        self._save_open_take()  # first of all: nothing below may stand between a take and its safety copy
+        try:
+            if self.hud is not None:
+                self.hud.set(None)
+            notify("Whisper restarting", why, self.cfg)
+        except Exception:  # noqa: BLE001
+            pass
         self._force_exit(0, 3)
 
     # -- watchdog ----------------------------------------------------------- #
@@ -2144,6 +2244,7 @@ class WhisperApp:
         """Forget what was dictated: the texts and the recordings kept beside them."""
         self.history.clear()
         clear_clips()
+        self.pending.clear(keep=set(self._in_flight))
 
     def microphones(self) -> tuple[list[str], str, str]:
         """(all microphones, the one picked or "" for the one macOS uses, the one macOS uses)."""
@@ -2439,6 +2540,7 @@ class WhisperApp:
         # first word is not spoken into a microphone that is still opening, or into a dead one.
         self._starting_since = time.monotonic()
         self._starting = True
+        self._mic_lost = False  # (a take cancelled just as its microphone went leaves this set)
         self._show(self.state)
         opened = None
         try:
@@ -2549,17 +2651,26 @@ class WhisperApp:
         held = stamp - self.pressed_at
         # Let go in the middle of a word (1 take in 14, measured)? Listen on until the voice stops.
         tail_until = time.monotonic() + TAIL_MAX_S
-        while self.recorder.voiced(TAIL_QUIET_S) and time.monotonic() < tail_until and not self._mic_lost:
+        # (a Bluetooth microphone hands its sound over in blocks of 0.1 s and more: between two of
+        # them a voice that goes on must not look like silence)
+        block = getattr(self.recorder, "cycle", 0) / max(getattr(self.recorder, "rate", 0), 1)
+        quiet = max(TAIL_QUIET_S, 1.5 * block)
+        while self.recorder.voiced(quiet) and time.monotonic() < tail_until and not self._mic_lost:
             time.sleep(0.01)
         self.recorder.on_chunk = None
-        audio = self.recorder.stop(wait=False)
-        extra = {"glitches": self.recorder.glitches, "lost": self._mic_lost}
-        self._mic_lost = False
-        play(self.cfg, SOUND_STOP)
-        self.state = IDLE
-        chunker, self.chunker = self.chunker, None
-        lang = self.engines.language
-        if held < float(self.cfg["hotkey"]["min_seconds"]) or audio.size == 0:
+        with self._ending:  # a Quit in this very moment waits for the safety copy (see _save_open_take)
+            audio = self.recorder.stop(wait=False)
+            extra = {"glitches": self.recorder.glitches, "lost": self._mic_lost}
+            self._mic_lost = False
+            play(self.cfg, SOUND_STOP)
+            self.state = IDLE
+            chunker, self.chunker = self.chunker, None
+            lang = self.engines.language
+            short = held < float(self.cfg["hotkey"]["min_seconds"]) or audio.size == 0
+            kept = None if short else self.pending.save(audio, lang)  # a crash or restart from here on can't lose the take
+            if kept is not None:
+                self._in_flight.add(kept)
+        if short:
             if chunker is not None:
                 chunker.cancel()
             if audio.size:  # a tap: said in the log, or a "listening…" line with nothing after it looks like a hang
@@ -2569,7 +2680,6 @@ class WhisperApp:
                 self.recorder.stale = True
                 self._dead_mic(held)
             return
-        kept = self.pending.save(audio, lang)  # a crash or restart from here on can't lose the take
         self.jobs.put(("take", audio, self.recorder.rate, chunker, lang, kept, extra))
 
     def _processor(self) -> None:
@@ -2580,8 +2690,11 @@ class WhisperApp:
             try:
                 if job[0] == "take":
                     _, audio, rate, chunker, lang, kept, extra = job
-                    if self._process(audio, rate, chunker, lang, extra) is not False:
-                        self.pending.done(kept)  # not read (False, or an error): it stays, and the next start tries again
+                    try:
+                        if self._process(audio, rate, chunker, lang, extra) is not False:
+                            self.pending.done(kept)  # not read (False, or an error): it stays, and the next start tries again
+                    finally:
+                        self._in_flight.discard(kept)
                 elif job[0] == "again":
                     self._type_again(job[1])
                 elif job[0] == "recover":
@@ -2817,7 +2930,9 @@ class WhisperApp:
         worker.join(budget + (0.5 if local else 0.0))
         if "text" in out:
             self._fix_misses = 0
-            if local and getattr(self.cleaner, "timed_out", False):
+            if local and getattr(self.cleaner, "timed_out", False) and squeezed:
+                log(f"the grammar fix had only {budget:.1f}s left; typed as heard")  # not the fixer's fault
+            elif local and getattr(self.cleaner, "timed_out", False):
                 if self._fix_slow:
                     self._fix_too_long = (max(words, self._fix_slow), time.monotonic())
                 self._fix_slow = words

@@ -160,6 +160,8 @@ class Cleaner:
         self._stopped = False    # stop() was called: never start again
         self.idle = None         # set by the app: a callable, True while no microphone is open
         self._registered = False
+        self._starting = threading.Lock()  # one start at a time: two would leave a server nobody stops
+        self._reviving = False
 
     def _stop_leftovers(self) -> None:
         """A llama-server with our model whose Whisper is gone (it then belongs to process 1) still
@@ -187,6 +189,13 @@ class Cleaner:
             time.sleep(0.05)
 
     def start(self) -> bool:
+        with self._starting:
+            proc = self.proc
+            if proc is not None and proc.poll() is None:
+                return True  # it is running already
+            return self._start()
+
+    def _start(self) -> bool:
         binary = shutil.which("llama-server")
         if not binary or not self.model.exists() or self._stopped:
             return False
@@ -205,15 +214,16 @@ class Cleaner:
         self._when_idle()
         if self._stopped:
             return False
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # (a name of its own for the server: stop() empties self.proc from another thread)
+        proc = self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if not self._registered:
             self._registered = True
             atexit.register(self.stop)
         if self._stopped:  # Whisper began to quit while this was starting
-            self._kill()
+            self._kill(proc)
             return False
         deadline = time.monotonic() + 90
-        while time.monotonic() < deadline and self.proc.poll() is None:
+        while time.monotonic() < deadline and proc.poll() is None and not self._stopped:
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1) as r:
                     if r.status == 200:
@@ -221,25 +231,29 @@ class Cleaner:
                         return True
             except Exception:  # noqa: BLE001
                 time.sleep(0.25)
-        self._kill()
+        self._kill(proc)
         return False
 
     def _revive(self) -> None:
         """The model's server is gone (crashed, or killed when memory ran short): start it again in
         the background. This take is typed as heard; at most one try per minute."""
         now = time.monotonic()
-        if self._stopped or now - self._revived_at < 60:
+        if self._stopped or self._reviving or now - self._revived_at < 60:
             return
         self._revived_at = now
+        self._reviving = True  # one at a time: a long dictation can outlast the minute between tries
         self.log("the local grammar fixer is not running; starting it again")
 
         def again() -> None:
-            for _ in range(600):  # never start a program while a microphone is open (see whisper.play)
-                if self._stopped or self.idle is None or self.idle():
-                    break
-                time.sleep(0.1)
-            if not self._stopped and not self.start():
-                self.log("the local grammar fixer did not start; trying again in a minute")
+            try:
+                for _ in range(600):  # never start a program while a microphone is open (see whisper.play)
+                    if self._stopped or self.idle is None or self.idle():
+                        break
+                    time.sleep(0.1)
+                if not self._stopped and not self.start():
+                    self.log("the local grammar fixer did not start; trying again in a minute")
+            finally:
+                self._reviving = False
 
         threading.Thread(target=again, daemon=True).start()
 
@@ -247,13 +261,14 @@ class Cleaner:
         self._stopped = True
         self._kill()
 
-    def _kill(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
+    def _kill(self, proc=None) -> None:
+        proc = proc or self.proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
             try:
-                self.proc.wait(timeout=3)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                proc.kill()
         self.proc = None
 
     def _ask(self, text: str, timeout: float = 10, language: str | None = None) -> str:
