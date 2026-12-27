@@ -428,6 +428,11 @@ FRAME = TARGET_SAMPLE_RATE // 50  # 20 ms
 MIN_PEAK = 0.004
 MIN_RMS = 0.001
 DEAD_MIC_PEAK = 0.001  # below this the microphone is muted, at volume zero or the wrong one
+SHORT_TAKE_S = 2.0     # a take this short is looked at before any engine hears it: is there a voice in it?
+VOICE_FRAMES = 4       # that many 20 ms frames of it ...
+VOICE_SHARE = 0.10     # ... at a tenth of how loud this person's speech usually is on this microphone
+VOICE_BAR = 0.012      # until that is known, on a MacBook's own microphone (taps: 0.015 for two frames at
+                       # most; the softest real take: 0.035 for thirteen. Measured 27 Dec 2026)
 
 # Parakeet skips words, sometimes the whole take, when speech starts or stops right at the edge of
 # the audio. So every result is checked against the audio. A take that got no words, or whose
@@ -456,6 +461,36 @@ def has_audio(audio: np.ndarray) -> bool:
     if float(np.max(np.abs(audio))) < MIN_PEAK:
         return False
     return float(np.sqrt(np.mean(np.square(audio)))) >= MIN_RMS
+
+
+def voice_frames(audio: np.ndarray) -> np.ndarray:
+    """Loudness of every 20 ms of the audio, without what lies below 150 Hz: a thump on the Mac's
+    case or a rumble is no voice."""
+    if audio.size < FRAME:
+        return np.zeros(0, dtype=np.float32)
+    n = 1 << (audio.size - 1).bit_length()  # a length the transform is quick at, whatever the take's
+    spec = np.fft.rfft(audio.astype(np.float32, copy=False), n)
+    spec[: int(150.0 * n / TARGET_SAMPLE_RATE) + 1] = 0
+    return frame_rms(np.fft.irfft(spec, n)[: audio.size].astype(np.float32))
+
+
+def speech_level(audio: np.ndarray) -> float:
+    """How loud the speech in a take is (its louder frames): what a short take is measured against."""
+    rms = voice_frames(audio[: 1 << 17])  # its first 8 seconds will do
+    return float(np.percentile(rms, 95)) if rms.size else 0.0
+
+
+def holds_voice(audio: np.ndarray, bar: float) -> bool:
+    """Is there a voice in this short take? A tap of the key records only the start sound and the
+    key itself, and the speech engine makes a word of that almost every time (42 of 44 silent
+    pieces of real takes, measured 27 Dec 2026), which was then typed. A voice is at least
+    VOICE_FRAMES frames at or above `bar`; the start sound manages two, and however loud the
+    speakers are it dies away within a frame or two, so frames far below the loudest don't count."""
+    rms = voice_frames(audio[int(TRIM_START_S * TARGET_SAMPLE_RATE): audio.size - int(TRIM_END_S * TARGET_SAMPLE_RATE)])
+    if rms.size < VOICE_FRAMES:
+        return False
+    second = float(np.sort(rms)[-2])  # (the second loudest: one click is not the measure)
+    return int(np.sum(rms >= max(bar, 0.25 * second))) >= VOICE_FRAMES
 
 
 def normalize_audio(audio: np.ndarray) -> np.ndarray:
@@ -1772,6 +1807,7 @@ class WhisperApp:
         self._show_lock = threading.Lock()
         self.history = store.History()
         self.stats = store.Stats()
+        self._levels = None  # how loud real dictations are, per kind of microphone (read when first needed)
         self.pending = store.Pending()
         self.processor = threading.Thread(target=self._processor, daemon=True)
         self.watchdog = threading.Thread(target=self._watchdog, daemon=True)
@@ -2342,6 +2378,27 @@ class WhisperApp:
         if pane:
             open_settings(pane)
 
+    def _voice_levels(self, kind: str) -> list:
+        """How loud the last real dictations were on this kind of microphone (from the numbers kept
+        on this Mac, so it is known again after a restart)."""
+        if self._levels is None:
+            self._levels = {}
+            for row in self.stats.rows(last=400, outcome="typed"):
+                if row.get("words", 0) >= 4 and isinstance(row.get("level"), float) and row["level"] > 0:
+                    self._levels.setdefault(row.get("mic", "other"), []).append(row["level"])
+        levels = self._levels.setdefault(kind, [])
+        del levels[:-30]
+        return levels
+
+    def _voice_bar(self) -> float:
+        """How loud a frame must be to count as voice in a short take on the microphone in use
+        (see holds_voice). 0: not known for this microphone yet, so short takes are not checked."""
+        kind = mic_kind(self.recorder.device)
+        levels = self._voice_levels(kind)
+        if len(levels) >= 5:
+            return min(max(VOICE_SHARE * float(np.median(levels)), 0.004), 0.03)
+        return VOICE_BAR if kind == "builtin" else 0.0
+
     def _missed(self, seconds: float, sound: bool, why: str = "", action: str = "") -> None:
         """A take ends with nothing typed: show it (and say it) instead of just vanishing.
         sound=True: there was something to type and it did not arrive, so the island says so in words."""
@@ -2588,13 +2645,19 @@ class WhisperApp:
         seconds = raw_audio.size / TARGET_SAMPLE_RATE
         peak = float(np.max(np.abs(raw_audio))) if raw_audio.size else 0.0
         audio = prepare_audio(raw_audio)
-        if audio is None:
+        bar = self._voice_bar() if audio is not None and seconds < SHORT_TAKE_S else 0.0
+        if audio is None or (bar and not holds_voice(raw_audio, bar)):
             if chunker is not None:
                 chunker.cancel()
             if self.history.enabled:
                 clip = (None, raw_audio, rate, "<dropped: no speech>", lang, self.recorder.device)
                 threading.Thread(target=keep_clip, args=clip, daemon=True).start()
-            log(f"no speech detected ({seconds:.1f}s, loudest sound {peak:.4f})")
+            if audio is None:
+                log(f"no speech detected ({seconds:.1f}s, loudest sound {peak:.4f})")
+            else:  # a tap, or a hold with nothing said: no engine gets to make a word of it
+                log(f"no voice in this {seconds:.1f}s key press (loudest sound {peak:.4f}); nothing typed")
+                self.stats.add(outcome="no_voice", v=VERSION, audio=seconds, mic=mic_kind(self.recorder.device),
+                               level=speech_level(raw_audio), bar=bar)
             if peak < DEAD_MIC_PEAK and seconds >= 1.0:
                 self.recorder.stale = True
                 self._dead_mic(seconds)
@@ -2708,7 +2771,11 @@ class WhisperApp:
                 self.hud.flash("done", 1.0, words=words)
         elif not LOG_TO_FILE:  # (--no-paste in a terminal; never into the log file)
             print(text, flush=True)
-        self.stats.add(outcome=outcome, total=total_s, words=words, moved=bool(front_then and front_now != front_then), **numbers)
+        level = speech_level(raw_audio)  # (after the typing: nobody waits for this)
+        if words >= 4:  # a real dictation: this is how loud this person speaks into this microphone
+            self._voice_levels(numbers["mic"]).append(level)
+        self.stats.add(outcome=outcome, total=total_s, words=words, moved=bool(front_then and front_now != front_then),
+                       level=level, **numbers)
 
     def _fix(self, text: str, fix_lang: str | None, limit: float | None = None, late: dict | None = None) -> str:
         """Grammar fix with a deadline: a slow fixer must never hold the text back.

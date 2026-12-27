@@ -282,7 +282,7 @@ class Hud:
     def __init__(self): self.events = []
     def set(self, m): self.events.append(("set", m))
     def flash(self, m, s, **info): self.events.append(("flash", m)); self.info = info
-import io, contextlib
+import io, contextlib, json
 def process(raw, script, whisper_text=None, cleaner=None, lang="auto"):
     app = W.WhisperApp(W.merge(cfg, {"output": {"paste": False}})); app.hud = Hud(); app.cleaner = cleaner
     app.engines = engines(script, whisper_text); logs.clear()
@@ -303,6 +303,59 @@ out, lg, app = process(noise(0.3, 0.00005), [])
 check("process: brush of the key -> no feedback", not app.hud.events and not any("<sound" in l for l in lg), lg)
 out, lg, app = process(noise(0.6, 0.002) * 3, [])
 check("process: short take, nothing heard -> grey flash, no sound", ("flash", "missed") in app.hud.events and not any("<sound" in l for l in lg), lg)
+
+# a tap of the key holds the start sound and the key itself, no voice: no engine gets to make a word of it
+def press(s, cue=0.015, room=0.002, word=0.0, word_s=0.0):
+    x = noise(s, room); x[: int(0.16 * SR)] = 0   # an opening microphone's first moments are empty
+    c = int(0.18 * SR); ring = np.sin(2 * np.pi * 1200 * np.arange(640) / SR) * np.repeat([1.0, 0.8], 320) * 1.414
+    x[c: c + 640] += (cue * ring).astype(np.float32)   # the start sound: two frames, then gone
+    if word:
+        w0 = int(0.3 * SR); n = min(int(word_s * SR), x.size - w0); x[w0: w0 + n] += voice(word_s, word)[:n]
+    return x
+def process_on(device, raw, script, before=None):
+    app = W.WhisperApp(W.merge(cfg, {"output": {"paste": False}})); app.hud = Hud(); app.cleaner = None
+    app.recorder.device = device; app.engines = engines(script); logs.clear()
+    if before: before(app)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): app._process(raw, 48000, None, "auto")
+    return buf.getvalue().strip(), list(logs), app
+kept_dir = store.DATA_DIR; store.DATA_DIR = Path(tempfile.mkdtemp())
+junk = [("Yeah.", [(0.1, 0.2)])]; mac = "MacBook Air Microphone"
+out, lg, app = process_on(mac, press(0.31), junk)
+check("tap (0.3 s): nothing typed, the engine is not even asked, no flash", out == "" and app.engines.parakeet.calls == 0 and not app.hud.events
+      and any("no voice in this 0.3s key press" in l for l in lg), (out, lg, app.hud.events))
+out, lg, app = process_on(mac, press(0.9), junk)
+check("key held 0.9 s with nothing said: nothing typed, grey flash, no sound", out == "" and app.engines.parakeet.calls == 0
+      and app.hud.events == [("flash", "missed")] and not any("<sound" in l for l in lg), (out, lg, app.hud.events))
+out, lg, app = process_on(mac, press(0.9, cue=0.15), junk)
+check("the same with the speakers ten times louder: still no voice", out == "" and app.engines.parakeet.calls == 0, (out, lg))
+out, lg, app = process_on(mac, press(0.7, word=0.05, word_s=0.25), [("Yes.", [(0.3, 0.5)])])
+check("one soft word in 0.7 s is typed", out == "Yes." and not any("no voice" in l for l in lg), (out, lg))
+out, lg, app = process_on(mac, press(0.7, cue=0.15, word=0.08, word_s=0.25), [("Yes.", [(0.3, 0.5)])])
+check("one word next to a loud start sound is typed", out == "Yes.", (out, lg))
+thump = press(0.9); thump += (0.2 * np.sin(2 * np.pi * 45 * np.arange(thump.size) / SR)).astype(np.float32)
+out, lg, app = process_on(mac, thump, junk)
+check("a rumble under the key press is no voice either", out == "" and app.engines.parakeet.calls == 0, (out, lg))
+out, lg, app = process_on(mac, np.concatenate((press(0.9), noise(1.5, 0.002))), junk)
+check("a longer take is left to the engine, as before", out == "Yeah." and app.engines.parakeet.calls >= 1, (out, lg))
+out, lg, app = process_on("Some USB microphone", press(0.9), junk)
+check("a microphone Whisper does not know yet: short takes go to the engine, as before", out == "Yeah.", (out, lg))
+rows = [json.loads(l) for l in (store.DATA_DIR / "stats.jsonl").read_text().splitlines()]
+check("numbers: a tap is counted as no voice, a typed take has its loudness", sum(r["outcome"] == "no_voice" for r in rows) == 4
+      and all(r.get("level", 0) > 0 for r in rows if r["outcome"] == "typed"), [(r["outcome"], r.get("level")) for r in rows])
+# ... and what counts as a voice follows how loud this person really speaks into this microphone
+store.DATA_DIR = Path(tempfile.mkdtemp()); st = store.Stats()
+for _ in range(6): st.add(outcome="typed", words=9, mic="other", level=0.05)   # a quiet microphone
+soft = press(0.7, cue=0.002, room=0.0005, word=0.014, word_s=0.25)
+out, lg, app = process_on("Some USB microphone", soft, [("Yes.", [(0.3, 0.5)])])
+check("quiet microphone: a soft word is a voice there (the bar follows its usual level)", out == "Yes." and abs(app._voice_bar() - 0.005) < 1e-6, (out, lg, app._voice_bar()))
+out, lg, app = process_on("Some USB microphone", press(0.9, cue=0.004, room=0.0005), junk)
+check("quiet microphone: its taps are dropped too, once its level is known", out == "" and app.engines.parakeet.calls == 0, (out, lg))
+store.DATA_DIR = Path(tempfile.mkdtemp()); st = store.Stats()
+for _ in range(6): st.add(outcome="typed", words=9, mic="builtin", level=0.2)   # someone who speaks loudly
+app = W.WhisperApp(cfg); app.recorder.device = mac
+check("the bar is a tenth of the usual speech level, within limits", abs(app._voice_bar() - 0.02) < 1e-6 and W.speech_level(voice(2.0, 0.08)) > 0.03, app._voice_bar())
+store.DATA_DIR = kept_dir
 typed = []
 W.paste_text = lambda text, cfg: typed.append(text)
 def process_typing(raw, script):
